@@ -1090,6 +1090,11 @@ type VulkanSpriteProgramFragUniformBufferObject struct {
 	iResolution                   [2]float32 // 8 bytes
 	aspectRatio                   float32
 	_padding2                     uint32 // 4 bytes
+	fm2kMode                      int32
+	fm2kAlpha                     int32
+	_fm2kPadding                  [2]uint32
+	fm2kAdd                       [3]float32
+	_fm2kPadding2                 uint32
 }
 
 type VulkanLightUniform struct {
@@ -1964,12 +1969,19 @@ func (r *Renderer_VK) CreateSpriteProgram() (*VulkanProgramInfo, error) {
 			PImmutableSamplers: nil,
 			StageFlags:         vk.ShaderStageFlags(vk.ShaderStageFragmentBit),
 		},
+		{
+			Binding:            4,
+			DescriptorCount:    1,
+			DescriptorType:     vk.DescriptorTypeCombinedImageSampler,
+			PImmutableSamplers: nil,
+			StageFlags:         vk.ShaderStageFlags(vk.ShaderStageFragmentBit),
+		},
 	}
 
 	layoutInfo := vk.DescriptorSetLayoutCreateInfo{
 		SType:        vk.StructureTypeDescriptorSetLayoutCreateInfo,
 		Flags:        vk.DescriptorSetLayoutCreateFlags(vk.DescriptorSetLayoutCreatePushDescriptorBit),
-		BindingCount: 4,
+		BindingCount: uint32(len(samplerLayoutBinding)),
 		PBindings:    samplerLayoutBinding,
 	}
 	var descriptorSetLayout vk.DescriptorSetLayout
@@ -5695,6 +5707,10 @@ func (r *Renderer_VK) SetUniformI(name string, value int) {
 		r.VKState.VulkanSpriteProgramFragUniformBufferObject.neg = uint32(value)
 	case "mask":
 		r.VKState.VulkanSpriteProgramFragUniformBufferObject.mask = int32(value)
+	case "fm2kMode":
+		r.VKState.VulkanSpriteProgramFragUniformBufferObject.fm2kMode = int32(value)
+	case "fm2kAlpha":
+		r.VKState.VulkanSpriteProgramFragUniformBufferObject.fm2kAlpha = int32(value)
 	}
 }
 
@@ -5730,6 +5746,8 @@ func (r *Renderer_VK) SetUniformFv(name string, values []float32) {
 		copy(r.VKState.VulkanSpriteProgramFragUniformBufferObject.add[:], values)
 	case "mult":
 		copy(r.VKState.VulkanSpriteProgramFragUniformBufferObject.mult[:], values)
+	case "fm2kAdd":
+		copy(r.VKState.VulkanSpriteProgramFragUniformBufferObject.fm2kAdd[:], values)
 	}
 }
 
@@ -6331,8 +6349,8 @@ func (r *Renderer_VK) RenderQuad() {
 		r.currentSpriteTexture.palTexture = r.VKState.palTexture
 	}
 
-	// Assign the texture for GrabPass to Binding 4 (custom shader only)
-	if targetProgram != r.spriteProgram && r.grabTexture != nil {
+	// Assign the texture for GrabPass to Binding 4.
+	if r.grabTexture != nil {
 		grabImageInfo := []vk.DescriptorImageInfo{
 			{
 				ImageLayout: vk.ImageLayoutShaderReadOnlyOptimal,

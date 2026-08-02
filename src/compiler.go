@@ -376,6 +376,7 @@ var triggerMap = map[string]int{
 	"bgmvar":             1,
 	"clamp":              1,
 	"clsnoverlap":        1,
+	"clsnoverlapenemy":   1,
 	"clsnvar":            1,
 	"combocount":         1,
 	"consecutivewins":    1,
@@ -1956,6 +1957,73 @@ func (c *CharCompiler) expValue(out *BytecodeExp, in *string,
 		}
 		out.append(be1...)
 		out.append(OC_ex_, OC_ex_clsnoverlap)
+	case "clsnoverlapenemy":
+		if err := c.checkOpeningParenthesis(in); err != nil {
+			return bvNone(), err
+		}
+		switch c.token {
+		case "clsn1":
+			bv1 = BytecodeInt(1)
+		case "clsn2":
+			bv1 = BytecodeInt(2)
+		case "size":
+			bv1 = BytecodeInt(3)
+		default:
+			return bvNone(), Error("Invalid collision box type: " + c.token)
+		}
+		c.token = c.tokenizer(in)
+		if c.token != "," {
+			return bvNone(), Error("Missing ',' in ClsnOverlapEnemy")
+		}
+		c.token = c.tokenizer(in)
+		switch c.token {
+		case "clsn1":
+			bv2 = BytecodeInt(1)
+		case "clsn2":
+			bv2 = BytecodeInt(2)
+		case "size":
+			bv2 = BytecodeInt(3)
+		default:
+			return bvNone(), Error("Invalid collision box type: " + c.token)
+		}
+		c.token = c.tokenizer(in)
+		if c.token != "," {
+			return bvNone(), Error("Missing own mask selector in ClsnOverlapEnemy")
+		}
+		c.token = c.tokenizer(in)
+		if bv3, err = c.expBoolOr(&be2, in); err != nil {
+			return bvNone(), err
+		}
+		if c.token != "," {
+			return bvNone(), Error("Missing target mask selector in ClsnOverlapEnemy")
+		}
+		c.token = c.tokenizer(in)
+		var be3 BytecodeExp
+		var bv4 BytecodeValue
+		if bv4, err = c.expBoolOr(&be3, in); err != nil {
+			return bvNone(), err
+		}
+		if c.token != "," {
+			return bvNone(), Error("Missing attack cancellation flag in ClsnOverlapEnemy")
+		}
+		c.token = c.tokenizer(in)
+		var be4 BytecodeExp
+		var bv5 BytecodeValue
+		if bv5, err = c.expBoolOr(&be4, in); err != nil {
+			return bvNone(), err
+		}
+		if err := c.checkClosingParenthesis(); err != nil {
+			return bvNone(), err
+		}
+		out.appendValue(bv1)
+		out.appendValue(bv2)
+		out.append(be2...)
+		out.appendValue(bv3)
+		out.append(be3...)
+		out.appendValue(bv4)
+		out.append(be4...)
+		out.appendValue(bv5)
+		out.append(OC_ex_, OC_ex_clsnoverlapenemy)
 	case "clsnvar":
 		if err := c.checkOpeningParenthesis(in); err != nil {
 			return bvNone(), err
@@ -4981,6 +5049,10 @@ func (c *CharCompiler) expValue(out *BytecodeExp, in *string,
 			out.append(OC_ex_movehitvar_playerno)
 		case "power":
 			out.append(OC_ex_movehitvar_power)
+		case "overlapx":
+			out.append(OC_ex_movehitvar_overlap_x)
+		case "overlapy":
+			out.append(OC_ex_movehitvar_overlap_y)
 		case "sparkx":
 			out.append(OC_ex_movehitvar_spark_x)
 		case "sparky":
@@ -6746,6 +6818,7 @@ func (c *CharCompiler) stateCompileCNS(states map[int32]StateBytecode, filename,
 			return errmes(err)
 		}
 		sbc := newStateBytecode(c.playerNo)
+		sbc.stateNo = c.stateNo
 		if _, ok := states[c.stateNo]; ok && c.stateNo < 0 {
 			*sbc = states[c.stateNo]
 		}
@@ -7934,6 +8007,7 @@ func (c *CharCompiler) stateCompileZSS(states map[int32]StateBytecode, filename,
 				}
 			}
 			sbc := newStateBytecode(c.playerNo)
+			sbc.stateNo = c.stateNo
 			if _, ok := states[c.stateNo]; ok && c.stateNo < 0 {
 				*sbc = states[c.stateNo]
 			}

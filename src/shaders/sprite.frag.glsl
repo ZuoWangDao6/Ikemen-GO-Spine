@@ -9,12 +9,22 @@
 		float alpha, gray, hue;
 		int mask;
 		bool isFlat, isRgba, isTrapez, neg;
+		float iTime;
+		vec2 iResolution;
+		float aspectRatio;
+		uint _padding2;
+		int fm2kMode;
+		int fm2kAlpha;
+		uvec2 _fm2kPadding;
+		vec3 fm2kAdd;
+		uint _fm2kPadding2;
 	};
 	layout(push_constant, std430) uniform u {
 		vec4 palUV;
 	};
 	layout(binding = 2) uniform sampler2D tex;
 	layout(binding = 3) uniform sampler2D pal;
+	layout(binding = 4) uniform sampler2D bgl_RenderedTexture;
 	layout(location = 0) in vec2 texcoord;
 	layout(location = 0) out vec4 FragColor;
 #else
@@ -35,6 +45,11 @@
 	uniform float alpha, gray, hue;
 	uniform int mask;
 	uniform bool isFlat, isRgba, isTrapez, neg;
+	uniform int fm2kMode;
+	uniform int fm2kAlpha;
+	uniform vec3 fm2kAdd;
+	uniform vec2 iResolution;
+	uniform sampler2D bgl_RenderedTexture;
 	COMPAT_VARYING vec2 texcoord;
 #endif
 
@@ -126,6 +141,55 @@ void main(void) {
 	// Sprites only, because flat colors are already tinted
 	if (!isFlat) {
 		c.rgb = mix(c.rgb, tint.rgb * c.a, tint.a);
+	}
+
+	if ((fm2kMode & 1) != 0) {
+		// 2DFM stores its palette channels in 5-bit steps. Smooth modifies
+		// those integers before the palette is converted to RGB565.
+		ivec3 sourceBytes = ivec3(floor(clamp(c.rgb, 0.0, 1.0) * 255.0 + 0.5));
+		ivec3 source5 = clamp((sourceBytes >> 3) + ivec3(fm2kAdd), ivec3(0), ivec3(31));
+		c.rgb = vec3(float(source5.r) / 31.0,
+			float(source5.g * 2) / 63.0,
+			float(source5.b) / 31.0);
+	}
+
+	int fm2kTransMode = (fm2kMode >> 1) & 7;
+	if (fm2kTransMode != 0) {
+		if (c.a <= 0.0) {
+			discard;
+		}
+
+		ivec3 sourceBytes = ivec3(floor(clamp(c.rgb, 0.0, 1.0) * 255.0 + 0.5));
+		ivec3 destinationBytes = ivec3(floor(
+			COMPAT_TEXTURE(bgl_RenderedTexture, gl_FragCoord.xy / iResolution).rgb * 255.0 + 0.5));
+		ivec3 source565 = sourceBytes >> ivec3(3, 2, 3);
+		ivec3 destination565 = destinationBytes >> ivec3(3, 2, 3);
+		ivec3 result565;
+		if (fm2kTransMode == 1) {
+			// 19666.exe 0x0040C2E4..0x0040C323.
+			result565 = (source565 >> 1) + (destination565 >> 1);
+		} else if (fm2kTransMode == 2) {
+			// 19666.exe 0x0040C3AE..0x0040C437.
+			result565 = min(source565 + destination565, ivec3(31, 63, 31));
+		} else if (fm2kTransMode == 3) {
+			// 19666.exe 0x0040C4E5..0x0040C563. Its RGB565 path
+			// clears a one-level green remainder as well as negatives.
+			result565 = max(destination565 - source565, ivec3(0));
+			if (result565.g == 1) {
+				result565.g = 0;
+			}
+		} else if (fm2kTransMode == 4) {
+			// 19666.exe 0x0040C648..0x0040C70C.
+			int destinationWeight = clamp(fm2kAlpha, 0, 32);
+			result565 = (source565 * (32 - destinationWeight)
+				+ destination565 * destinationWeight) >> 5;
+		} else {
+			result565 = source565;
+		}
+		c = vec4(float(result565.r) / 31.0,
+			float(result565.g) / 63.0,
+			float(result565.b) / 31.0,
+			1.0);
 	}
 
 	FragColor = c;

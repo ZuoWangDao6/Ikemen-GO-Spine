@@ -1280,6 +1280,7 @@ type MoveHitVar struct {
 	overridden        bool
 	playerid          int32
 	playerno          int
+	overlapxy         [2]float32
 	sparkxy           [2]float32
 }
 
@@ -1318,6 +1319,15 @@ type AfterImage struct {
 	priority       int32
 	ignorehitpause bool
 	needsetup      bool
+	fm2k           bool
+	fm2kCount      int32
+	fm2kInterval   int32
+	fm2kTrans      int32
+	fm2kGradient   int32
+	fm2kColor      [4]int32
+	fm2kCountdown  int32
+	fm2kPhase      int32
+	fm2kSkipRecord bool
 }
 
 func newAfterImage() *AfterImage {
@@ -1494,7 +1504,35 @@ func (ai *AfterImage) recAfterImg(sd *SpriteData, hitpause bool) {
 		return
 	}
 
-	if ai.restgap <= 0 {
+	shouldRecord := false
+	if ai.fm2k {
+		// 19666.exe runs the entity-history update before opcode 0x25. The
+		// newly configured slot therefore cannot capture until the next source
+		// update. IKEMEN calls recAndCue on the controller's target frame, so
+		// consume that first call without advancing the 100 Hz source clock.
+		if ai.fm2kSkipRecord {
+			ai.fm2kSkipRecord = false
+			ai.timecount++
+			return
+		}
+
+		// IKEMEN advances at 60 Hz. Preserve the 2DFM 100 Hz countdown with a
+		// 5:3 rational phase instead of rounding Interval to one fixed timegap.
+		ai.fm2kPhase += 5
+		sourceUpdates := ai.fm2kPhase / 3
+		ai.fm2kPhase %= 3
+		for ; sourceUpdates > 0; sourceUpdates-- {
+			ai.fm2kCountdown--
+			if ai.fm2kCountdown < 0 {
+				shouldRecord = true
+				ai.fm2kCountdown = ai.fm2kInterval
+			}
+		}
+	} else if ai.restgap <= 0 {
+		shouldRecord = true
+	}
+
+	if shouldRecord {
 		img := &ai.imgs[ai.imgidx]
 
 		// Start from a shallow copy
@@ -1531,10 +1569,14 @@ func (ai *AfterImage) recAfterImg(sd *SpriteData, hitpause bool) {
 
 		ai.imgidx = (ai.imgidx + 1) % int32(len(ai.imgs))
 		ai.reccount++
-		ai.restgap = ai.timegap
+		if !ai.fm2k {
+			ai.restgap = ai.timegap
+		}
 	}
 
-	ai.restgap--
+	if !ai.fm2k {
+		ai.restgap--
+	}
 	ai.timecount++
 }
 
@@ -1548,6 +1590,12 @@ func (ai *AfterImage) isActive() bool {
 }
 
 func (ai *AfterImage) recAndCue(sd *SpriteData, playerNo int, rec bool, hitpause bool) {
+	advance := rec || hitpause && ai.ignorehitpause
+	if ai.fm2k && advance {
+		// 2DFM records the history before the subsequent draw pass.
+		ai.recAfterImg(sd, hitpause)
+	}
+
 	end := (Min(Min(ai.reccount, int32(len(ai.imgs))), ai.length) / ai.framegap) * ai.framegap
 
 	for i := ai.framegap; i <= end; i += ai.framegap {
@@ -1571,13 +1619,87 @@ func (ai *AfterImage) recAndCue(sd *SpriteData, playerNo int, rec bool, hitpause
 				continue
 			}
 
-			ai.palfx[step].remap = sd.pfx.remap
+			palfx := *ai.palfx[step]
+			palfx.fm2kMode = 0
+			palfx.fm2kAlpha = 0
+			palfx.fm2kAdd = [3]int32{}
+			baseColor := [4]int32{}
+			if sd.pfx != nil && sd.pfx.enable && sd.pfx.fm2kColorSet {
+				baseColor = sd.pfx.fm2kColor
+				if sd.pfx.fm2kColorTrans != 4 {
+					// 19666.exe 0x00413A24..0x00413A3D keeps the source
+					// alpha only for [彩]/[色] transparency mode 4.
+					baseColor[3] = 0
+				}
+			}
+			fm2kWeight := int32(100)
+			if ai.fm2k {
+				switch ai.fm2kGradient {
+				case 0:
+					// 19666.exe 0x0040CE95..0x0040CEAE restores the one
+					// draw-time [彩]/[色] base saved before the history loop.
+					for channel := 0; channel < 3; channel++ {
+						palfx.eAdd[channel] = 0
+						palfx.fm2kAdd[channel] = baseColor[channel]
+					}
+					palfx.fm2kMode = 1
+				case 1:
+					// 19666.exe 0x0040CEBC..0x0040CED5 assigns the signed
+					// profile channels directly. Apply them after normal
+					// PalFX so the built-in shader retains 2DFM's 5-bit step.
+					for channel := 0; channel < 3; channel++ {
+						palfx.eAdd[channel] = 0
+						palfx.fm2kAdd[channel] = ai.fm2kColor[channel]
+					}
+					palfx.fm2kMode = 1
+				case 2:
+					if ai.fm2kCount > 0 && ai.fm2kInterval > 0 {
+						// 19666.exe 0x0040CEDA..0x0040CF96:
+						// phase = 100 * (Interval * oldest-based-rank + countdown)
+						//         / (Count * Interval)
+						// color = (raw * (100 - phase) + base * phase) / 100.
+						// The base is the current draw-time [彩]/[色] tuple,
+						// shared by the complete history loop.
+						rank := ai.fm2kCount - i
+						phase := 100 * (ai.fm2kInterval*rank + ai.fm2kCountdown) /
+							(ai.fm2kCount * ai.fm2kInterval)
+						phase = Clamp(phase, 0, 100)
+						fm2kWeight = 100 - phase
+						for channel := 0; channel < 3; channel++ {
+							palfx.eAdd[channel] = 0
+							palfx.fm2kAdd[channel] =
+								(ai.fm2kColor[channel]*fm2kWeight +
+									baseColor[channel]*phase) / 100
+						}
+						palfx.fm2kMode = 1
+					}
+				}
+			}
+			if ai.fm2k && ai.fm2kTrans >= 1 && ai.fm2kTrans <= 4 {
+				// 19666.exe 0x0040C282 dispatches 1..4 to Half, Add, Dark
+				// and the 0..32 weighted Alpha branch respectively.
+				palfx.fm2kMode |= ai.fm2kTrans << 1
+				if ai.fm2kTrans == 4 {
+					switch ai.fm2kGradient {
+					case 0:
+						palfx.fm2kAlpha = Clamp(baseColor[3], 0, 32)
+					case 2:
+						palfx.fm2kAlpha = Clamp(
+							(ai.fm2kColor[3]*fm2kWeight+
+								baseColor[3]*(100-fm2kWeight))/100,
+							0, 32)
+					default:
+						palfx.fm2kAlpha = Clamp(ai.fm2kColor[3], 0, 32)
+					}
+				}
+			}
+			palfx.remap = sd.pfx.remap
 
 			// Prepare AfterImage sprite data
 			imgsd := *img
 
 			// Apply the dynamic effects
-			imgsd.pfx = ai.palfx[step]
+			imgsd.pfx = &palfx
 			imgsd.trans = ai.trans
 			imgsd.alpha = ai.alpha
 			imgsd.priority = img.priority - step // Afterimages decrease in sprpriority over time
@@ -1592,7 +1714,7 @@ func (ai *AfterImage) recAndCue(sd *SpriteData, playerNo int, rec bool, hitpause
 		}
 	}
 
-	if rec || hitpause && ai.ignorehitpause {
+	if !ai.fm2k && advance {
 		ai.recAfterImg(sd, hitpause)
 	}
 }
@@ -3127,52 +3249,54 @@ const (
 )
 
 type CharSystemVar struct {
-	airJumpCount          int32
-	assertFlag            AssertSpecialFlag
-	hitCount              int32
-	guardCount            int32
-	uniqHitCount          int32
-	pauseMovetime         int32
-	superMovetime         int32
-	ignoreDarkenTime      int32
-	unhittableTime        int32
-	bindTime              int32
-	bindToId              int32
-	bindPos               [3]float32
-	bindPosAdd            [3]float32
-	bindFacing            float32
-	hitPauseTime          int32
-	rot                   Rotation
-	anglerot              [3]float32
-	xshear                float32
-	projection            Projection
-	fLength               float32
-	angleDrawScale        [2]float32
-	trans                 TransType
-	alpha                 [2]int32
-	window                [4]float32
-	systemFlag            SystemCharFlag
-	specialFlag           CharSpecialFlag
-	sprPriority           int32
-	layerNo               int32
-	receivedDmg           int32
-	receivedHits          int32
-	sizeWidth             [2]float32
-	edgeWidth             [2]float32
-	sizeHeight            [2]float32
-	sizeDepth             [2]float32
-	edgeDepth             [2]float32
-	attackMul             [4]float32 // 0 Damage, 1 Red Life, 2 Dizzy Points, 3 Guard Points
-	superDefenseMul       float32
-	superDefenseMulBuffer float32
-	fallDefenseMul        float32
-	customDefense         float32
-	finalDefense          float64
-	defenseMulDelay       bool
-	counterHit            bool
-	prevNoStandGuard      bool
-	prevPauseMovetime     int32
-	prevSuperMovetime     int32
+	airJumpCount           int32
+	assertFlag             AssertSpecialFlag
+	hitCount               int32
+	guardCount             int32
+	uniqHitCount           int32
+	pauseMovetime          int32
+	superMovetime          int32
+	ignoreDarkenTime       int32
+	unhittableTime         int32
+	bindTime               int32
+	bindToId               int32
+	bindPos                [3]float32
+	bindPosAdd             [3]float32
+	bindFacing             float32
+	hitPauseTime           int32
+	fm2kPauseTime          int32
+	fm2kPauseTimeAddBuffer int32
+	rot                    Rotation
+	anglerot               [3]float32
+	xshear                 float32
+	projection             Projection
+	fLength                float32
+	angleDrawScale         [2]float32
+	trans                  TransType
+	alpha                  [2]int32
+	window                 [4]float32
+	systemFlag             SystemCharFlag
+	specialFlag            CharSpecialFlag
+	sprPriority            int32
+	layerNo                int32
+	receivedDmg            int32
+	receivedHits           int32
+	sizeWidth              [2]float32
+	edgeWidth              [2]float32
+	sizeHeight             [2]float32
+	sizeDepth              [2]float32
+	edgeDepth              [2]float32
+	attackMul              [4]float32 // 0 Damage, 1 Red Life, 2 Dizzy Points, 3 Guard Points
+	superDefenseMul        float32
+	superDefenseMulBuffer  float32
+	fallDefenseMul         float32
+	customDefense          float32
+	finalDefense           float64
+	defenseMulDelay        bool
+	counterHit             bool
+	prevNoStandGuard       bool
+	prevPauseMovetime      int32
+	prevSuperMovetime      int32
 }
 
 type FFBWaveform byte
@@ -3261,82 +3385,87 @@ type Char struct {
 	cnssysvar           map[int32]int32
 	cnssysfvar          map[int32]float32
 	CharSystemVar
-	aimg                 *AfterImage
-	p1facing             float32
-	cpucmd               int32
-	offset               [2]float32
-	stchtmp              bool
-	inguarddist          bool
-	pushed               bool
-	hitdefContact        bool
-	atktmp               int8 // 1 hitdef can hit, 0 cannot hit, -1 other
-	hittmp               int8 // 0 idle, 1 being hit, 2 falling, -1 reversaldef
-	acttmp               int8 // 1 unpaused, 0 default, -1 hitpause, -2 pause
-	minus                int8 // Essentially the current negative state
-	platformPosY         float32
-	groundAngle          float32
-	ownpal               bool
-	ownProjectile        bool
-	winquote             int32
-	movelist             int32
-	memberNo             int
-	selectNo             int
-	inheritJuggle        int32
-	inheritChannels      int32
-	mapArray             map[string]float32
-	mapDefault           map[string]float32
-	remapSpr             RemapPreset
-	clipboardText        []string
-	dialogue             []string
-	immortal             bool
-	kovelocity           bool
-	preserve             bool
-	inputFlag            InputBits
-	inputShift           [][2]int
-	pauseBool            bool
-	downHitOffset        bool
-	koEchoTimer          int32
-	groundLevel          float32
-	shadowAnim           *Animation
-	shadowAnimelem       int32
-	shadowColor          [3]int32
-	shadowIntensity      int32
-	shadowKeeptransform  bool
-	shadowOffset         [2]float32
-	shadowWindow         [4]float32
-	shadowXscale         float32
-	shadowXshear         float32
-	shadowYscale         float32
-	shadowRot            Rotation
-	shadowProjection     Projection
-	shadowfLength        float32
-	reflectAnim          *Animation
-	reflectAnimelem      int32
-	reflectColor         [3]int32
-	reflectIntensity     int32
-	reflectKeeptransform bool
-	reflectOffset        [2]float32
-	reflectWindow        [4]float32
-	reflectXscale        float32
-	reflectXshear        float32
-	reflectYscale        float32
-	reflectRot           Rotation
-	reflectProjection    Projection
-	reflectfLength       float32
-	ownclsnscale         bool
-	pushPriority         int32
-	pushAffectTeam       int32
-	prevfallflag         bool
-	makeDustSpacing      int
-	hitStateChangeIdx    int32
-	currentSctrlIndex    int32
-	analogAxes           [6]float32
-	enableSyncId         bool
-	shader               string
-	shaderParams         [16]float32
-	shaderTime           int32
-	pctype               ProjContact
-	pctime, pcid         int32
+	aimg                       *AfterImage
+	p1facing                   float32
+	cpucmd                     int32
+	offset                     [2]float32
+	stchtmp                    bool
+	inguarddist                bool
+	pushed                     bool
+	hitdefContact              bool
+	atktmp                     int8 // 1 hitdef can hit, 0 cannot hit, -1 other
+	attackCanceledTick         int
+	clsnOverlapEnemyQuery      [4][5]int32
+	clsnOverlapEnemyQueryTick  [4]int
+	fm2kAI                     bool
+	hittmp                     int8 // 0 idle, 1 being hit, 2 falling, -1 reversaldef
+	acttmp                     int8 // 1 unpaused, 0 default, -1 hitpause, -2 pause
+	minus                      int8 // Essentially the current negative state
+	platformPosY               float32
+	groundAngle                float32
+	ownpal                     bool
+	ownProjectile              bool
+	winquote                   int32
+	movelist                   int32
+	memberNo                   int
+	selectNo                   int
+	inheritJuggle              int32
+	inheritChannels            int32
+	mapArray                   map[string]float32
+	mapDefault                 map[string]float32
+	remapSpr                   RemapPreset
+	clipboardText              []string
+	dialogue                   []string
+	immortal                   bool
+	kovelocity                 bool
+	preserve                   bool
+	inputFlag                  InputBits
+	inputShift                 [][2]int
+	pauseBool                  bool
+	downHitOffset              bool
+	koEchoTimer                int32
+	groundLevel                float32
+	shadowAnim                 *Animation
+	shadowAnimelem             int32
+	shadowColor                [3]int32
+	shadowIntensity            int32
+	shadowKeeptransform        bool
+	shadowOffset               [2]float32
+	shadowWindow               [4]float32
+	shadowXscale               float32
+	shadowXshear               float32
+	shadowYscale               float32
+	shadowRot                  Rotation
+	shadowProjection           Projection
+	shadowfLength              float32
+	reflectAnim                *Animation
+	reflectAnimelem            int32
+	reflectColor               [3]int32
+	reflectIntensity           int32
+	reflectKeeptransform       bool
+	reflectOffset              [2]float32
+	reflectWindow              [4]float32
+	reflectXscale              float32
+	reflectXshear              float32
+	reflectYscale              float32
+	reflectRot                 Rotation
+	reflectProjection          Projection
+	reflectfLength             float32
+	ownclsnscale               bool
+	pushPriority               int32
+	pushAffectTeam             int32
+	prevfallflag               bool
+	makeDustSpacing            int
+	hitStateChangeIdx          int32
+	currentSctrlIndex          int32
+	analogAxes                 [6]float32
+	enableSyncId               bool
+	shader                     string
+	shaderParams               [16]float32
+	shaderTime                 int32
+	pctype                     ProjContact
+	pctime, pcid               int32
+	parasitismStateTransitions [][2]int32
 	//soundChannels        SoundChannels // Moved to system
 }
 
@@ -3363,24 +3492,25 @@ func (c *Char) panic(msg string) {
 func (c *Char) init(n int, idx int) {
 	// Reset struct with defaults
 	*c = Char{
-		playerNo:      n,
-		helperIndex:   idx,
-		controller:    n,
-		analogAxes:    [6]float32{},
-		animPN:        n,
-		id:            -1,
-		parentId:      -1,
-		hoverIdx:      -1,
-		mctype:        MC_Hit,
-		ownpal:        true,
-		facing:        1,
-		minus:         3,
-		winquote:      -1,
-		movelist:      0,
-		clsnBaseScale: [2]float32{1, 1},
-		clsnScaleMul:  [2]float32{1, 1},
-		clsnScale:     [2]float32{1, 1},
-		zScale:        1,
+		playerNo:           n,
+		helperIndex:        idx,
+		controller:         n,
+		analogAxes:         [6]float32{},
+		animPN:             n,
+		id:                 -1,
+		parentId:           -1,
+		hoverIdx:           -1,
+		attackCanceledTick: -1,
+		mctype:             MC_Hit,
+		ownpal:             true,
+		facing:             1,
+		minus:              3,
+		winquote:           -1,
+		movelist:           0,
+		clsnBaseScale:      [2]float32{1, 1},
+		clsnScaleMul:       [2]float32{1, 1},
+		clsnScale:          [2]float32{1, 1},
+		zScale:             1,
 		//aimg:          *newAfterImage(),
 		CharSystemVar: CharSystemVar{
 			superDefenseMul: 1.0,
@@ -3457,6 +3587,66 @@ func (c *Char) clsnOverlapTrigger(box1, pid, box2 int32) bool {
 		return false
 	}
 	return c.clsnCheck(getter, box1, box2, false)
+}
+
+func (c *Char) clsnOverlapEnemyTrigger(
+	box1, box2, ownMaskVar, targetMaskVar int32,
+	cancelAttacks bool,
+) bool {
+	query := [5]int32{box1, box2, ownMaskVar, targetMaskVar, int32(Btoi(cancelAttacks))}
+	for i := range c.clsnOverlapEnemyQuery {
+		if c.clsnOverlapEnemyQueryTick[i] == sys.tickCount &&
+			c.clsnOverlapEnemyQuery[i] == query {
+			return true
+		}
+	}
+	remember := func(ch *Char, value [5]int32) {
+		slot := 0
+		for i := range ch.clsnOverlapEnemyQuery {
+			if ch.clsnOverlapEnemyQueryTick[i] != sys.tickCount {
+				slot = i
+				break
+			}
+		}
+		ch.clsnOverlapEnemyQuery[slot] = value
+		ch.clsnOverlapEnemyQueryTick[slot] = sys.tickCount
+	}
+	ownMask := int32(-1)
+	if ownMaskVar >= 0 {
+		ownMask = c.cnsvar[ownMaskVar]
+	} else if ownMaskVar < -1 {
+		// -1 selects every box. Values below -1 carry a direct mask encoded as
+		// -(mask + 2), allowing generated 2DFM contact sensors to select exact
+		// zero-power Clsn1 boxes without consuming another CNS variable.
+		ownMask = -ownMaskVar - 2
+	}
+	matched := false
+	for _, getter := range sys.charList.creationOrder {
+		if getter == nil || getter.id == c.id || !c.isEnemyOf(getter) {
+			continue
+		}
+		targetMask := int32(-1)
+		if targetMaskVar >= 0 {
+			targetMask = getter.cnsvar[targetMaskVar]
+		} else if targetMaskVar < -1 {
+			targetMask = -targetMaskVar - 2
+		}
+		if overlap, _, _, _ := c.clsnCheckResult(
+			getter, box1, box2, false, ownMask, targetMask, true); overlap {
+			matched = true
+			if cancelAttacks {
+				remember(getter, [5]int32{
+					box2, box1, targetMaskVar, ownMaskVar, 1,
+				})
+				c.attackCanceledTick = sys.tickCount
+				getter.attackCanceledTick = sys.tickCount
+			}
+		}
+	}
+	if matched {
+		remember(c, query)
+	}
+	return matched
 }
 
 /*
@@ -5048,6 +5238,13 @@ func (c *Char) getAILevel() float32 {
 	return 0
 }
 
+func (c *Char) fm2kAIStrength() int32 {
+	if c == nil || !c.fm2kAI || c.helperIndex != 0 || c.getAILevel() <= 0 {
+		return 0
+	}
+	return Clamp(int32(math.Round(float64(c.getAILevel()*12.5))), 1, 100)
+}
+
 func (c *Char) setAILevel(level float32) {
 	if c.playerNo < 0 || c.playerNo >= len(sys.aiLevel) {
 		return
@@ -6565,7 +6762,18 @@ func (c *Char) changeStateEx(no int32, pn int, anim, ctrl int32, ffx string) {
 		c.setCtrl(ctrl != 0)
 	}
 
-	if c.stateChange1(no, pn) && sys.changeStateNest == 0 && c.minus == 0 {
+	previousStateNo := c.ss.no
+	stateChanged := c.stateChange1(no, pn)
+	if stateChanged && previousStateNo != c.ss.no {
+		if len(c.parasitismStateTransitions) >= 32 {
+			copy(c.parasitismStateTransitions, c.parasitismStateTransitions[1:])
+			c.parasitismStateTransitions = c.parasitismStateTransitions[:31]
+		}
+		c.parasitismStateTransitions = append(
+			c.parasitismStateTransitions,
+			[2]int32{previousStateNo, c.ss.no})
+	}
+	if stateChanged && sys.changeStateNest == 0 && c.minus == 0 {
 		for c.stchtmp && sys.changeStateNest < MaxLoop {
 			c.stateChange2()
 			sys.changeStateNest++
@@ -9053,6 +9261,24 @@ func (c *Char) hitPause() bool {
 	return c.hitPauseTime > 0
 }
 
+func (c *Char) hitPauseTimeSet(value int32) {
+	c.hitPauseTime = value
+	c.fm2kPauseTime = 0
+	c.fm2kPauseTimeAddBuffer = 0
+}
+
+func (c *Char) fm2kPauseTimeAdd(value int32, deferred bool) {
+	if value <= 0 {
+		return
+	}
+	if deferred {
+		c.fm2kPauseTimeAddBuffer += value
+		return
+	}
+	c.hitPauseTime += value
+	c.fm2kPauseTime = c.hitPauseTime
+}
+
 func (c *Char) angleSet(a float32) {
 	c.anglerot[0] = a
 }
@@ -10135,14 +10361,20 @@ func (c *Char) projClsnOverlapTrigger(index int, targetID, boxType int32) bool {
 }
 
 func (c *Char) clsnCheck(getter *Char, charbox, getterbox int32, reqcheck bool) bool {
+	overlap, _, _, _ := c.clsnCheckResult(getter, charbox, getterbox, reqcheck, -1, -1, false)
+	return overlap
+}
+
+func (c *Char) clsnCheckResult(getter *Char, charbox, getterbox int32, reqcheck bool,
+	mask1, mask2 int32, strict bool) (bool, int, int, [2]float32) {
 	// Safety checks
 	if c == nil || getter == nil || c.anim == nil || getter.anim == nil {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 
 	// Clsnproxies do not hit nor get hit themselves. They act as extensions of their parent's clsn boxes.
 	if c.isclsnproxy || getter.isclsnproxy {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 
 	// Determine which characters to check
@@ -10165,24 +10397,32 @@ func (c *Char) clsnCheck(getter *Char, charbox, getterbox int32, reqcheck bool) 
 	// Check collision for all combinations
 	for _, charSingle := range charTotal {
 		for _, getterSingle := range getterTotal {
-			if charSingle.clsnCheckSingle(getterSingle, charbox, getterbox, reqcheck) {
-				return true
+			if overlap, clsn1index, clsn2index, overlapxy :=
+				charSingle.clsnCheckSingleResult(
+					getterSingle, charbox, getterbox, reqcheck, mask1, mask2, strict); overlap {
+				return true, clsn1index, clsn2index, overlapxy
 			}
 		}
 	}
 
-	return false
+	return false, -1, -1, [2]float32{}
 }
 
 func (c *Char) clsnCheckSingle(getter *Char, charbox, getterbox int32, reqcheck bool) bool {
+	overlap, _, _, _ := c.clsnCheckSingleResult(getter, charbox, getterbox, reqcheck, -1, -1, false)
+	return overlap
+}
+
+func (c *Char) clsnCheckSingleResult(getter *Char, charbox, getterbox int32, reqcheck bool,
+	mask1, mask2 int32, strict bool) (bool, int, int, [2]float32) {
 	// Safety checks
 	if c == nil || getter == nil || c.anim == nil || getter.anim == nil {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 
 	// Standby or disabled check
 	if c.scf(SCF_standby) || getter.scf(SCF_standby) || c.scf(SCF_disabled) || getter.scf(SCF_disabled) {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 
 	// Projectiles trade with their Clsn2 only
@@ -10196,7 +10436,7 @@ func (c *Char) clsnCheckSingle(getter *Char, charbox, getterbox int32, reqcheck 
 	reqtype := c.hitdef.p2clsnrequire
 	if reqtype > 0 {
 		if (reqtype == 1 || reqtype == 2) && len(getter.getClsn(reqtype)) == 0 {
-			return false
+			return false, -1, -1, [2]float32{}
 		}
 	}
 
@@ -10205,7 +10445,7 @@ func (c *Char) clsnCheckSingle(getter *Char, charbox, getterbox int32, reqcheck 
 	clsn2 := getter.getClsn(getterbox)
 
 	if len(clsn1) == 0 || len(clsn2) == 0 {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 
 	// Exceptions for size boxes as they don't rescale or rotate
@@ -10223,7 +10463,7 @@ func (c *Char) clsnCheckSingle(getter *Char, charbox, getterbox int32, reqcheck 
 		getterangle = 0
 	}
 
-	return sys.clsnOverlap(
+	return sys.clsnOverlapResult(
 		clsn1,
 		charscale,
 		[...]float32{c.pos[0]*c.localscl + c.offsetX()*c.localscl,
@@ -10236,6 +10476,9 @@ func (c *Char) clsnCheckSingle(getter *Char, charbox, getterbox int32, reqcheck 
 			getter.pos[1]*getter.localscl + getter.offsetY()*getter.localscl},
 		getter.facing,
 		getterangle,
+		mask1,
+		mask2,
+		strict,
 	)
 }
 
@@ -10353,7 +10596,7 @@ func (c *Char) attrCheck(getter *Char, ghd *HitDef, gstyp StateType) bool {
 			return false
 		}
 		// Check HitDef validity
-		if c.hitdef.attr <= 0 || c.atktmp == 0 {
+		if c.hitdef.attr <= 0 || c.atktmp == 0 || c.attackCanceledTick == sys.tickCount {
 			return false
 		}
 
@@ -10436,7 +10679,8 @@ func (c *Char) hittableByChar(getter *Char, ghd *HitDef, gst StateType, proj boo
 	}
 
 	// Enemy (c) always loses if they have an invalid HitDef or ReversalDef
-	if c.atktmp == 0 || (c.hitdef.attr <= 0 || c.ss.stateType == ST_L) && c.hitdef.reversal_attr <= 0 {
+	if c.attackCanceledTick == sys.tickCount ||
+		c.atktmp == 0 || (c.hitdef.attr <= 0 || c.ss.stateType == ST_L) && c.hitdef.reversal_attr <= 0 {
 		return true
 	}
 
@@ -10560,14 +10804,28 @@ func (c *Char) hitResultCheck(getter *Char, proj *Projectile) (hitResult int32) 
 	// Check if getter was already being hit. For hitcount tracking
 	getterInCombo := (getter.ss.moveType == MT_H || getter.csf(CSF_gethit)) && !getter.ghv.guarded
 
+	// 19666.exe 0x0040F3C2..0x0040F3EA consumes exactly one value after a
+	// root defender's collision has passed the normal gates. The decision is
+	// independent of later guardability checks: an accepted roll can still
+	// resolve as a hit for an unguardable attack.
+	fm2kAutoGuard := false
+	fm2kAutoGuardCallsBefore := uint32(0)
+	fm2kAutoGuardValue := int32(-1)
+	fm2kAutoGuardStrength := getter.fm2kAIStrength()
+	if proj == nil && getter.helperIndex == 0 && fm2kAutoGuardStrength > 0 {
+		fm2kAutoGuardCallsBefore = sys.fm2kRandomCalls
+		fm2kAutoGuardValue = sys.fm2kRandom()
+		fm2kAutoGuard = fm2kAutoGuardValue%100 < fm2kAutoGuardStrength
+	}
+
 	// Check if the enemy can guard this attack
 	// Unguardable flag also affects projectiles
 	// https://github.com/ikemen-engine/Ikemen-GO/issues/2367
-	canguard := !c.asf(ASF_unguardable) && getter.scf(SCF_guard) &&
+	canguard := !c.asf(ASF_unguardable) && (getter.scf(SCF_guard) || fm2kAutoGuard) &&
 		(!getter.csf(CSF_gethit) || getter.ghv.guarded)
 
 	// Automatically choose high or low in case of auto guard
-	if canguard && getter.asf(ASF_autoguard) && getter.acttmp > 0 && !getter.csf(CSF_gethit) {
+	if canguard && (getter.asf(ASF_autoguard) || fm2kAutoGuard) && getter.acttmp > 0 && !getter.csf(CSF_gethit) {
 		highflag := hd.guardflag&int32(HF_H) != 0
 		lowflag := hd.guardflag&int32(HF_L) != 0
 		if highflag != lowflag {
@@ -10598,6 +10856,12 @@ func (c *Char) hitResultCheck(getter *Char, proj *Projectile) (hitResult int32) 
 				getter.ghv.guardko = true
 			}
 		}
+	}
+	if fm2kAutoGuardValue >= 0 {
+		parasitismRecordFM2KCollisionGuardRandom(
+			c, getter, fm2kAutoGuardCallsBefore, sys.fm2kRandomCalls,
+			fm2kAutoGuardValue, fm2kAutoGuardStrength, fm2kAutoGuard,
+			!c.asf(ASF_unguardable), hitResult)
 	}
 
 	// If using ReversalDef or hitting with type None, the hitResult is negative
@@ -11423,6 +11687,11 @@ func (c *Char) actionPrepare() {
 	if c.minus != 3 || c.csf(CSF_destroy) || c.scf(SCF_disabled) {
 		return
 	}
+	if c.fm2kPauseTimeAddBuffer != 0 {
+		c.hitPauseTime += c.fm2kPauseTimeAddBuffer
+		c.fm2kPauseTime = c.hitPauseTime
+		c.fm2kPauseTimeAddBuffer = 0
+	}
 	c.pauseBool = false
 	if c.cmd != nil {
 		if sys.supertime > 0 {
@@ -11615,6 +11884,10 @@ func (c *Char) actionPrepare() {
 
 func (c *Char) actionRun() {
 	if c.minus != 3 || c.csf(CSF_destroy) || c.scf(SCF_disabled) {
+		return
+	}
+	if c.fm2kPauseTime > 0 {
+		c.minus = 1
 		return
 	}
 	// Run state -4
@@ -12202,7 +12475,7 @@ func (c *Char) tick() {
 		//if c.hitPauseTime > 0 {
 		//	c.ss.clearHitPauseExecutionToggleFlags()
 		//}
-		c.hitPauseTime = 0
+		c.hitPauseTimeSet(0)
 		//c.targetDrop(-1, false) // GitHub #1148
 		pn := c.playerNo
 		if c.ghv.p2getp1state && !c.ghv.guarded {
@@ -12277,6 +12550,9 @@ func (c *Char) tick() {
 	if !c.pause() {
 		if c.hitPauseTime > 0 {
 			c.hitPauseTime--
+			if c.fm2kPauseTime > 0 {
+				c.fm2kPauseTime--
+			}
 			if c.hitPauseTime == 0 {
 				//c.ss.clearHitPauseExecutionToggleFlags()
 				//Having a hitStateChangeIdx means that ChangeState was performed during the hitpause
@@ -12328,9 +12604,11 @@ func (c *Char) cueDebugDraw() {
 			if len(clsn1) > 0 {
 				if c.scf(SCF_standby) {
 					// Add nothing
-				} else if c.atktmp != 0 && c.hitdef.reversal_attr > 0 {
+				} else if c.attackCanceledTick != sys.tickCount &&
+					c.atktmp != 0 && c.hitdef.reversal_attr > 0 {
 					sys.debugc1rev.Add(clsn1, xoff, yoff, xs, ys, angle)
-				} else if c.atktmp != 0 && c.hitdef.attr > 0 {
+				} else if c.attackCanceledTick != sys.tickCount &&
+					c.atktmp != 0 && c.hitdef.attr > 0 {
 					sys.debugc1hit.Add(clsn1, xoff, yoff, xs, ys, angle)
 				} else {
 					sys.debugc1not.Add(clsn1, xoff, yoff, xs, ys, angle)
@@ -13080,7 +13358,8 @@ func (cl *CharList) hitDetectionPlayer(getter *Char) {
 			continue
 		}
 
-		if c.atktmp != 0 && c.id != getter.id &&
+		if c.attackCanceledTick != sys.tickCount &&
+			c.atktmp != 0 && c.id != getter.id &&
 			(c.hitdef.affectteam == 0 || (getter.teamside != c.hitdef.teamside) == (c.hitdef.affectteam > 0)) {
 
 			// Guard distance check
@@ -13164,7 +13443,8 @@ func (cl *CharList) hitDetectionPlayer(getter *Char) {
 				}
 
 				// If collision OK then get the hit type and act accordingly
-				if zok && c.clsnCheck(getter, 1, c.hitdef.p2clsncheck, true) {
+				if overlap, _, _, overlapxy :=
+					c.clsnCheckResult(getter, 1, c.hitdef.p2clsncheck, true, -1, -1, false); zok && overlap {
 					if hitResult := c.hitResultCheck(getter, nil); hitResult != 0 {
 						// Check if MoveContact should be updated
 						// Hit type None should also set MoveHit here
@@ -13250,12 +13530,12 @@ func (cl *CharList) hitDetectionPlayer(getter *Char) {
 									getter.hittmp = -1
 								}
 								if !getter.csf(CSF_gethit) {
-									getter.hitPauseTime = Max(1, c.hitdef.pausetime[1]+Btoi(hpfix))
+									getter.hitPauseTimeSet(Max(1, c.hitdef.pausetime[1]+Btoi(hpfix)))
 								}
 							}
 							if !c.csf(CSF_gethit) && (getter.ss.stateType == ST_A && c.hitdef.air_type != HT_None ||
 								getter.ss.stateType != ST_A && c.hitdef.ground_type != HT_None) {
-								c.hitPauseTime = Max(1, c.hitdef.pausetime[0]+Btoi(hpfix))
+								c.hitPauseTimeSet(Max(1, c.hitdef.pausetime[0]+Btoi(hpfix)))
 								// In Mugen, the hitpause only actually takes effect in the next frame
 								// In Mugen, despite hit type None being supposed to apply hitpause, that doesn't happen
 								// Curiously, if a HitOverride is used the hitpause will be restored
@@ -13267,7 +13547,7 @@ func (cl *CharList) hitDetectionPlayer(getter *Char) {
 								c.mctime = -1
 							}
 							if !c.csf(CSF_gethit) {
-								c.hitPauseTime = Max(1, c.hitdef.guard_pausetime[0]+Btoi(hpfix))
+								c.hitPauseTimeSet(Max(1, c.hitdef.guard_pausetime[0]+Btoi(hpfix)))
 							}
 						}
 						if c.hitdef.hitonce > 0 {
@@ -13277,6 +13557,8 @@ func (cl *CharList) hitDetectionPlayer(getter *Char) {
 						c.mhv.frame = true
 						c.mhv.playerid = getter.id
 						c.mhv.playerno = getter.playerNo
+						c.mhv.overlapxy[0] = (overlapxy[0] - c.pos[0]*c.localscl) * c.facing / c.localscl
+						c.mhv.overlapxy[1] = (overlapxy[1] - c.pos[1]*c.localscl) / c.localscl
 						if c.hitdef.unhittabletime[0] >= 0 {
 							c.unhittableTime = c.hitdef.unhittabletime[0]
 						}
@@ -13405,7 +13687,8 @@ func (cl *CharList) hitDetectionProjectile(getter *Char) {
 			}
 
 			// Cancel a projectile with hitflag P
-			if getter.atktmp != 0 && (getter.hitdef.affectteam == 0 ||
+			if getter.attackCanceledTick != sys.tickCount &&
+				getter.atktmp != 0 && (getter.hitdef.affectteam == 0 ||
 				(p.hitdef.teamside != getter.teamside) == (getter.hitdef.affectteam > 0)) &&
 				getter.hitdef.hitflag&int32(HF_P) != 0 &&
 				getter.projClsnCheck(p, 1, 2) &&

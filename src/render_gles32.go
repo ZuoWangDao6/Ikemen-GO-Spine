@@ -749,8 +749,9 @@ func (r *Renderer_GLES32) Init() {
 	r.spriteShader, _ = r.newShaderProgram(vertShader, fragShader, "", "Main Shader", true)
 	r.spriteShader.RegisterAttributes("position", "uv")
 	r.spriteShader.RegisterUniforms("modelview", "projection", "x1x2x4x3",
-		"alpha", "tint", "mask", "neg", "gray", "add", "mult", "isFlat", "isRgba", "isTrapez", "hue")
-	r.spriteShader.RegisterTextures("pal", "tex")
+		"alpha", "tint", "mask", "neg", "gray", "add", "mult", "isFlat", "isRgba", "isTrapez", "hue",
+		"fm2kMode", "fm2kAlpha", "fm2kAdd", "iResolution")
+	r.spriteShader.RegisterTextures("pal", "tex", "bgl_RenderedTexture")
 
 	// Configure spriteVAO
 	gl.BindVertexArray(r.spriteVAO)

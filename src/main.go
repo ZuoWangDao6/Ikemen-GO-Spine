@@ -232,13 +232,14 @@ func processCommandLine() {
 			args = append(args, a)
 		}
 		boolFlags := map[string]bool{
-			"-windowed":       true,
-			"-togglelifebars": true,
-			"-maxpowermode":   true,
-			"-debug":          true,
-			"-nojoy":          true,
-			"-nomusic":        true,
-			"-nosound":        true,
+			"-windowed":          true,
+			"-togglelifebars":    true,
+			"-maxpowermode":      true,
+			"-debug":             true,
+			"-nojoy":             true,
+			"-nomusic":           true,
+			"-nosound":           true,
+			"-parasitism.hidden": true,
 		}
 		key := ""
 		player := 1

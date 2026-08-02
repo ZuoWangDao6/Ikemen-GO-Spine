@@ -55,23 +55,36 @@ func newPalFXDef() *PalFXDef {
 
 type PalFX struct {
 	PalFXDef
-	remap        []int
-	allowNeg     bool // Can use negative color math
-	sintime      [4]int32
-	enable       bool
-	eAllowNeg    bool
-	eInvertall   bool
-	eInvertblend int32
-	eAdd         [3]int32
-	eMul         [3]int32
-	eColor       float32
-	eHue         float32
-	eInterpolate bool
-	eiAdd        [3]int32
-	eiMul        [3]int32
-	eiColor      float32
-	eiHue        float32
-	eiTime       int32
+	remap                     []int
+	allowNeg                  bool // Can use negative color math
+	sintime                   [4]int32
+	enable                    bool
+	eAllowNeg                 bool
+	eInvertall                bool
+	eInvertblend              int32
+	eAdd                      [3]int32
+	eMul                      [3]int32
+	eColor                    float32
+	eHue                      float32
+	eInterpolate              bool
+	eiAdd                     [3]int32
+	eiMul                     [3]int32
+	eiColor                   float32
+	eiHue                     float32
+	eiTime                    int32
+	fm2kMode                  int32
+	fm2kAlpha                 int32
+	fm2kAdd                   [3]int32
+	fm2kColorSet              bool
+	fm2kColor                 [4]int32
+	fm2kColorTrans            int32
+	fm2kPaletteActive         bool
+	fm2kPaletteMode           int32
+	fm2kPaletteFrom           [4]int32
+	fm2kPaletteTo             [4]int32
+	fm2kPaletteDuration       int32
+	fm2kPaletteRemaining      int32
+	fm2kPaletteLastSourceTick int32
 }
 
 func newPalFX() *PalFX {
@@ -81,6 +94,19 @@ func newPalFX() *PalFX {
 func (pf *PalFX) clearWithNeg(neg bool) {
 	pf.PalFXDef = *newPalFXDef()
 	pf.allowNeg = neg
+	pf.fm2kMode = 0
+	pf.fm2kAlpha = 0
+	pf.fm2kAdd = [3]int32{}
+	pf.fm2kColorSet = false
+	pf.fm2kColor = [4]int32{}
+	pf.fm2kColorTrans = 0
+	pf.fm2kPaletteActive = false
+	pf.fm2kPaletteMode = 0
+	pf.fm2kPaletteFrom = [4]int32{}
+	pf.fm2kPaletteTo = [4]int32{}
+	pf.fm2kPaletteDuration = 0
+	pf.fm2kPaletteRemaining = 0
+	pf.fm2kPaletteLastSourceTick = 0
 	for i := 0; i < len(pf.sintime); i++ {
 		pf.sintime[i] = 0
 	}
@@ -88,6 +114,114 @@ func (pf *PalFX) clearWithNeg(neg bool) {
 
 func (pf *PalFX) clear() {
 	pf.clearWithNeg(false)
+}
+
+func (pf *PalFX) restoreFM2KState(previous *PalFX) {
+	if previous == nil {
+		return
+	}
+	pf.fm2kMode = previous.fm2kMode
+	pf.fm2kAlpha = previous.fm2kAlpha
+	pf.fm2kAdd = previous.fm2kAdd
+	pf.fm2kColorSet = previous.fm2kColorSet
+	pf.fm2kColor = previous.fm2kColor
+	pf.fm2kColorTrans = previous.fm2kColorTrans
+	if !previous.fm2kPaletteActive {
+		return
+	}
+	pf.fm2kPaletteActive = previous.fm2kPaletteActive
+	pf.fm2kPaletteMode = previous.fm2kPaletteMode
+	pf.fm2kPaletteFrom = previous.fm2kPaletteFrom
+	pf.fm2kPaletteTo = previous.fm2kPaletteTo
+	pf.fm2kPaletteDuration = previous.fm2kPaletteDuration
+	pf.fm2kPaletteRemaining = previous.fm2kPaletteRemaining
+	pf.fm2kPaletteLastSourceTick = previous.fm2kPaletteLastSourceTick
+}
+
+func (pf *PalFX) setFM2KPalette(values [7]int32) {
+	pf.fm2kPaletteActive = true
+	pf.fm2kPaletteMode = values[0]
+	if values[6] != 0 {
+		pf.fm2kPaletteFrom = [4]int32{
+			pf.fm2kAdd[0], pf.fm2kAdd[1], pf.fm2kAdd[2], pf.fm2kAlpha}
+	} else {
+		pf.fm2kPaletteFrom = [4]int32{}
+	}
+	pf.fm2kPaletteTo = [4]int32{values[1], values[2], values[3], values[4]}
+	pf.fm2kPaletteDuration = Max(0, values[5])
+	pf.fm2kPaletteRemaining = pf.fm2kPaletteDuration
+	pf.fm2kPaletteLastSourceTick = sys.gameTime() * 5 / 3
+	pf.fm2kMode |= 1
+	pf.fm2kAdd = [3]int32{
+		pf.fm2kPaletteFrom[0], pf.fm2kPaletteFrom[1], pf.fm2kPaletteFrom[2]}
+	pf.fm2kAlpha = pf.fm2kPaletteFrom[3]
+}
+
+func (pf *PalFX) stepFM2KPalette() {
+	if !pf.fm2kPaletteActive {
+		return
+	}
+	currentSourceTick := sys.gameTime() * 5 / 3
+	steps := Max(0, currentSourceTick-pf.fm2kPaletteLastSourceTick)
+	pf.fm2kPaletteLastSourceTick = currentSourceTick
+	advanced := false
+	for ; steps > 0 && pf.fm2kPaletteRemaining > 0; steps-- {
+		pf.fm2kPaletteRemaining--
+		advanced = true
+	}
+	// 19666.exe consumes the palette state after the action scripts have run.
+	// Re-applying the current interpolation point here is what makes a later
+	// same-tick ColorEffect write transient, while still letting a preceding
+	// ColorEffect become the captured base of setFM2KPalette.
+	if pf.fm2kPaletteRemaining > 0 || advanced {
+		elapsedPercent := int32(100)
+		if pf.fm2kPaletteDuration > 0 {
+			elapsedPercent = (pf.fm2kPaletteDuration - pf.fm2kPaletteRemaining) *
+				100 / pf.fm2kPaletteDuration
+		}
+		for channel := 0; channel < 4; channel++ {
+			value := (pf.fm2kPaletteFrom[channel]*(100-elapsedPercent) +
+				pf.fm2kPaletteTo[channel]*elapsedPercent) / 100
+			if channel < 3 {
+				pf.fm2kAdd[channel] = value
+			} else {
+				pf.fm2kAlpha = value
+			}
+		}
+	}
+	pf.fm2kMode |= 1
+}
+
+// drawFM2KPalette performs mode 3 at the source draw boundary. 19666.exe
+// consumes one process-global value for the complete RGBA tuple each time a
+// visible entity enters 0x0040CA90; it does not mutate the shared palette
+// profile itself, so the sampled values live only in this draw copy.
+func (pf *PalFX) drawFM2KPalette() *PalFX {
+	if pf == nil || !pf.fm2kPaletteActive || pf.fm2kPaletteMode != 3 ||
+		pf.fm2kPaletteRemaining <= 0 {
+		return pf
+	}
+
+	draw := *pf
+	callsBefore := sys.fm2kRandomCalls
+	randomValue := sys.fm2kRandom()
+	randomPercent := randomValue % 100
+	for channel := 0; channel < 4; channel++ {
+		value := (pf.fm2kPaletteTo[channel]*(100-randomPercent) +
+			pf.fm2kPaletteFrom[channel]*randomPercent) / 100
+		if channel < 3 {
+			draw.fm2kAdd[channel] = value
+		} else {
+			draw.fm2kAlpha = value
+		}
+	}
+	draw.fm2kMode |= 1
+	parasitismRecordFM2KPaletteRandom(
+		callsBefore, sys.fm2kRandomCalls, randomValue, randomPercent,
+		pf.fm2kPaletteFrom, pf.fm2kPaletteTo,
+		[4]int32{draw.fm2kAdd[0], draw.fm2kAdd[1], draw.fm2kAdd[2], draw.fm2kAlpha},
+		pf.fm2kPaletteDuration, pf.fm2kPaletteRemaining)
+	return &draw
 }
 
 func (pf *PalFX) getSynFx(blendMode TransType, alpha [2]int32) *PalFX {
@@ -271,7 +405,8 @@ func (pf *PalFX) interpolationUpdate() {
 }
 
 func (pf *PalFX) step() {
-	pf.enable = pf.time != 0
+	pf.stepFM2KPalette()
+	pf.enable = pf.time != 0 || pf.fm2kColorSet || pf.fm2kPaletteActive
 	if pf.enable {
 		pf.eInterpolate = pf.interpolate
 		if pf.eInterpolate {

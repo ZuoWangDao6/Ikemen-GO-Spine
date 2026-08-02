@@ -795,6 +795,9 @@ func encodeInputs(inputs InputBits) []byte {
 func (rs *RollbackSession) LiveChecksum() uint32 {
 	// System variables. Check always
 	buf := writeI32(sys.randseed)
+	buf = append(buf, writeI32(int32(sys.fm2kRandomState))...)
+	buf = append(buf, writeI32(int32(sys.fm2kRandomCalls))...)
+	buf = append(buf, writeI32(int32(sys.fm2kSourcePhase))...)
 	buf = append(buf, writeI32(sys.matchTime)...)
 	buf = append(buf, writeI32(sys.curRoundTime)...)
 

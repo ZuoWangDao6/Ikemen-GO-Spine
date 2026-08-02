@@ -459,6 +459,10 @@ func (c *CharCompiler) changeStateSub(is IniSection,
 		changeState_readplayerid, VT_Int, 1, false); err != nil {
 		return err
 	}
+	if err := c.paramValue(is, sc, "parasitism.fm2krandom",
+		changeState_parasitismFM2KRandom, VT_Int, 3, false); err != nil {
+		return err
+	}
 	if c.block != nil && c.stateNo >= 0 && c.block.ignorehitpause == -1 {
 		// Assign a unique index to ignorehitpause for this controller
 		c.block.ignorehitpause = sys.cgi[c.playerNo].hitPauseToggleFlagCount
@@ -1527,6 +1531,14 @@ func (c *CharCompiler) palFX(is IniSection, sc *StateControllerBase) (StateContr
 			palFX_redirectid, VT_Int, 1, false); err != nil {
 			return err
 		}
+		if err := c.paramValue(is, sc, "parasitism.fm2k",
+			palFX_parasitismFM2K, VT_Int, 5, false); err != nil {
+			return err
+		}
+		if err := c.paramValue(is, sc, "parasitism.fm2kpalette",
+			palFX_parasitismFM2KPalette, VT_Int, 7, false); err != nil {
+			return err
+		}
 		return c.palFXSub(is, sc, "")
 	})
 	return *ret, err
@@ -1534,6 +1546,10 @@ func (c *CharCompiler) palFX(is IniSection, sc *StateControllerBase) (StateContr
 
 func (c *CharCompiler) allPalFX(is IniSection, sc *StateControllerBase) (StateController, error) {
 	ret, err := (*allPalFX)(sc), c.stateSec(is, func() error {
+		if err := c.paramValue(is, sc, "parasitism.fm2kpalette",
+			palFX_parasitismFM2KPalette, VT_Int, 7, false); err != nil {
+			return err
+		}
 		return c.palFXSub(is, sc, "")
 	})
 	return *ret, err
@@ -1547,6 +1563,10 @@ func (c *CharCompiler) bgPalFX(is IniSection, sc *StateControllerBase) (StateCon
 		}
 		if err := c.paramValue(is, sc, "index",
 			bgPalFX_index, VT_Int, 1, false); err != nil {
+			return err
+		}
+		if err := c.paramValue(is, sc, "parasitism.fm2kpalette",
+			palFX_parasitismFM2KPalette, VT_Int, 7, false); err != nil {
 			return err
 		}
 		if err := c.palFXSub(is, sc, ""); err != nil {
@@ -1619,6 +1639,10 @@ func (c *CharCompiler) afterImageSub(is IniSection, sc *StateControllerBase, pre
 	}
 	if err := c.paramValue(is, sc, prefix+"ignorehitpause",
 		afterImage_ignorehitpause, VT_Bool, 1, false); err != nil {
+		return err
+	}
+	if err := c.paramValue(is, sc, "parasitism.fm2k",
+		afterImage_parasitismFM2K, VT_Int, 8, false); err != nil {
 		return err
 	}
 	return nil
@@ -2814,6 +2838,10 @@ func (c *CharCompiler) varSet(is IniSection, sc *StateControllerBase) (StateCont
 			varSet_redirectid, VT_Int, 1, false); err != nil {
 			return err
 		}
+		if err := c.paramValue(is, sc, "parasitism.fm2kai",
+			varSet_parasitismFM2KAI, VT_Int, 4, false); err != nil {
+			return err
+		}
 		return c.varSetSub(is, sc, 0)
 	})
 	return *ret, err
@@ -3323,6 +3351,10 @@ func (c *CharCompiler) envShake(is IniSection, sc *StateControllerBase) (StateCo
 		}
 		if err := c.paramValue(is, sc, "dir",
 			envShake_dir, VT_Float, 1, false); err != nil {
+			return err
+		}
+		if err := c.paramValue(is, sc, "parasitism.fm2k",
+			envShake_parasitismFM2K, VT_Int, 6, false); err != nil {
 			return err
 		}
 		return nil
@@ -6513,6 +6545,14 @@ func (c *CharCompiler) modifyPlayer(is IniSection, sc *StateControllerBase) (Sta
 		}
 		if err := c.paramValue(is, sc, "pausemovetime",
 			modifyPlayer_pausemovetime, VT_Int, 1, false); err != nil {
+			return err
+		}
+		if err := c.paramValue(is, sc, "playerno.self.hitpausetimeadd",
+			modifyPlayer_playerno_self_hitpausetimeadd, VT_Int, 1, false); err != nil {
+			return err
+		}
+		if err := c.paramValue(is, sc, "playerno.other.hitpausetimeadd",
+			modifyPlayer_playerno_other_hitpausetimeadd, VT_Int, 1, false); err != nil {
 			return err
 		}
 		if err := c.paramValue(is, sc, "supermovetime",

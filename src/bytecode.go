@@ -629,6 +629,7 @@ const (
 	OC_ex_spriteplayerno
 	OC_ex_attack
 	OC_ex_clsnoverlap
+	OC_ex_clsnoverlapenemy
 	OC_ex_combocount
 	OC_ex_consecutivewins
 	OC_ex_decisiveround
@@ -670,6 +671,8 @@ const (
 	OC_ex_movehitvar_playerid
 	OC_ex_movehitvar_playerno
 	OC_ex_movehitvar_power
+	OC_ex_movehitvar_overlap_x
+	OC_ex_movehitvar_overlap_y
 	OC_ex_movehitvar_spark_x
 	OC_ex_movehitvar_spark_y
 	OC_ex_movehitvar_uniqhit
@@ -3270,6 +3273,14 @@ func (be BytecodeExp) run_ex(c *Char, i *int, oc *Char) {
 		id := sys.bcStack.Pop().ToI()
 		c1 := sys.bcStack.Pop().ToI()
 		sys.bcStack.PushB(c.clsnOverlapTrigger(c1, id, c2))
+	case OC_ex_clsnoverlapenemy:
+		cancelAttacks := sys.bcStack.Pop().ToB()
+		targetMaskVar := sys.bcStack.Pop().ToI()
+		ownMaskVar := sys.bcStack.Pop().ToI()
+		c2 := sys.bcStack.Pop().ToI()
+		c1 := sys.bcStack.Pop().ToI()
+		sys.bcStack.PushB(c.clsnOverlapEnemyTrigger(
+			c1, c2, ownMaskVar, targetMaskVar, cancelAttacks))
 	case OC_ex_combocount:
 		sys.bcStack.PushI(c.comboCount())
 	case OC_ex_consecutivewins:
@@ -3399,6 +3410,10 @@ func (be BytecodeExp) run_ex(c *Char, i *int, oc *Char) {
 		sys.bcStack.PushI(c.mhv.playerid)
 	case OC_ex_movehitvar_power:
 		sys.bcStack.PushI(c.mhv.power)
+	case OC_ex_movehitvar_overlap_x:
+		sys.bcStack.PushF(c.mhv.overlapxy[0] * (c.localscl / oc.localscl))
+	case OC_ex_movehitvar_overlap_y:
+		sys.bcStack.PushF(c.mhv.overlapxy[1] * (c.localscl / oc.localscl))
 	case OC_ex_movehitvar_overridden:
 		sys.bcStack.PushB(c.mhv.overridden)
 	case OC_ex_movehitvar_playerno:
@@ -4604,6 +4619,15 @@ func (b StateBlock) Run(c *Char, ps []int32) (changeState bool) {
 			}
 			// Run state controllers
 			if !interrupt {
+				ownerStateNo := c.ss.no
+				if sys.workingState != nil {
+					ownerStateNo = sys.workingState.stateNo
+				}
+				controllerTargetBefore := parasitismCaptureStateControllerTarget(c, ownerStateNo, b.persistentIndex)
+				controllerType := ""
+				if len(b.ctrls) > 0 {
+					controllerType = fmt.Sprintf("%T", b.ctrls[0])
+				}
 				for _, sc := range b.ctrls {
 					switch sc.(type) {
 					case StateBlock:
@@ -4614,17 +4638,21 @@ func (b StateBlock) Run(c *Char, ps []int32) (changeState bool) {
 					}
 					if sc.Run(c, ps) {
 						if sys.loopBreak {
+							parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, false, controllerTargetBefore)
 							sys.loopBreak = false
 							interrupt = true
 							break
 						}
 						if sys.loopContinue {
+							parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, false, controllerTargetBefore)
 							sys.loopContinue = false
 							break
 						}
+						parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, true, controllerTargetBefore)
 						return true
 					}
 				}
+				parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, false, controllerTargetBefore)
 			}
 			// Decide if for loop should be stopped
 			if b.forLoop {
@@ -4653,11 +4681,20 @@ func (b StateBlock) Run(c *Char, ps []int32) (changeState bool) {
 			}
 		}
 	} else {
+		ownerStateNo := c.ss.no
+		if sys.workingState != nil {
+			ownerStateNo = sys.workingState.stateNo
+		}
 		if len(b.trigger) > 0 && !b.trigger.evalB(c) {
 			if b.elseBlock != nil {
 				return b.elseBlock.Run(c, ps)
 			}
 			return false
+		}
+		controllerTargetBefore := parasitismCaptureStateControllerTarget(c, ownerStateNo, b.persistentIndex)
+		controllerType := ""
+		if len(b.ctrls) > 0 {
+			controllerType = fmt.Sprintf("%T", b.ctrls[0])
 		}
 		for _, sc := range b.ctrls {
 			switch sc.(type) {
@@ -4668,9 +4705,11 @@ func (b StateBlock) Run(c *Char, ps []int32) (changeState bool) {
 				}
 			}
 			if sc.Run(c, ps) {
+				parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, true, controllerTargetBefore)
 				return true
 			}
 		}
+		parasitismRecordStateControllerRun(c, ownerStateNo, b.persistentIndex, controllerType, false, controllerTargetBefore)
 	}
 	if b.persistentIndex >= 0 {
 		ps[b.persistentIndex] = b.persistent
@@ -5138,6 +5177,7 @@ const (
 	changeState_continue
 	changeState_readplayerid
 	changeState_redirectid
+	changeState_parasitismFM2KRandom
 )
 
 func (sc changeState) Run(c *Char, _ []int32) bool {
@@ -5149,6 +5189,8 @@ func (sc changeState) Run(c *Char, _ []int32) bool {
 	stop := (crun.id == c.id)
 	var v, a, ctrl int32 = -1, -1, -1
 	ffx := ""
+	var fm2kRandomLimit, fm2kRandomCompare, fm2kRandomSourceScriptIndex int32
+	hasFM2KRandom := false
 
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
@@ -5161,9 +5203,28 @@ func (sc changeState) Run(c *Char, _ []int32) bool {
 			ffx = exp[0].evalS()
 		case changeState_continue:
 			stop = !exp[0].evalB(c)
+		case changeState_parasitismFM2KRandom:
+			hasFM2KRandom = true
+			fm2kRandomLimit = Clamp(exp[0].evalI(c), 0, 0xffff)
+			fm2kRandomCompare = Clamp(exp[1].evalI(c), 0, 0xffff)
+			fm2kRandomSourceScriptIndex = exp[2].evalI(c)
 		}
 		return true
 	})
+	if hasFM2KRandom {
+		// 19666.exe 0x004139A3..0x004139BA consumes the shared MSVC
+		// LCG only after this script/controller is reached. A remainder at or
+		// below Compare falls through; only a strict greater-than branches.
+		callsBefore := sys.fm2kRandomCalls
+		value := sys.fm2kRandom()
+		taken := value%(fm2kRandomLimit+1) > fm2kRandomCompare
+		parasitismRecordFM2KRandomBranchDecision(
+			c, fm2kRandomSourceScriptIndex, callsBefore, sys.fm2kRandomCalls,
+			value, fm2kRandomLimit, fm2kRandomCompare, taken)
+		if !taken {
+			return false
+		}
+	}
 	crun.changeState(v, a, ctrl, ffx)
 	return stop
 }
@@ -5890,6 +5951,8 @@ const (
 	palFX_hue
 	palFX_last = iota - 1
 	palFX_redirectid
+	palFX_parasitismFM2K
+	palFX_parasitismFM2KPalette
 )
 
 func (sc palFX) runSub(c *Char, pfd *PalFXDef, paramID byte, exp []BytecodeExp) {
@@ -5977,7 +6040,11 @@ func (sc palFX) Run(c *Char, _ []int32) bool {
 	if pf == nil {
 		pf = newPalFX()
 	}
+	previous := *pf
 	pf.clearWithNeg(true)
+	pf.restoreFM2KState(&previous)
+	hasFM2KColor := false
+	hasFM2KPalette := false
 
 	// Mugen 1.1 invertblend fallback
 	if c.stWgi().mugenver[0] == 1 && c.stWgi().mugenver[1] == 1 &&
@@ -5989,9 +6056,42 @@ func (sc palFX) Run(c *Char, _ []int32) bool {
 		if paramID == palFX_redirectid {
 			return true // Skip runSub
 		}
+		if paramID == palFX_parasitismFM2K {
+			pf.fm2kColorTrans = exp[0].evalI(c)
+			for channel := 0; channel < 4; channel++ {
+				pf.fm2kColor[channel] = exp[channel+1].evalI(c)
+			}
+			pf.fm2kColorSet = true
+			pf.fm2kMode = 1 | (pf.fm2kColorTrans << 1)
+			pf.fm2kAdd = [3]int32{
+				pf.fm2kColor[0], pf.fm2kColor[1], pf.fm2kColor[2]}
+			if pf.fm2kColorTrans == 4 {
+				pf.fm2kAlpha = pf.fm2kColor[3]
+			} else {
+				pf.fm2kAlpha = 0
+			}
+			hasFM2KColor = true
+			return true
+		}
+		if paramID == palFX_parasitismFM2KPalette {
+			values := [7]int32{}
+			for i := range values {
+				values[i] = exp[i].evalI(c)
+			}
+			pf.setFM2KPalette(values)
+			hasFM2KPalette = true
+			return true
+		}
 		sc.runSub(c, &pf.PalFXDef, paramID, exp)
 		return true
 	})
+	if hasFM2KColor || hasFM2KPalette {
+		// The generated add parameter is the stock IKEMEN/MUGEN fallback.
+		// The typed extension applies ColorEffect and palette channels through
+		// the same source-order-sensitive RGB565 registers, so retaining the
+		// fallback would color the sprite twice.
+		pf.add = [3]int32{}
+	}
 
 	return false
 }
@@ -5999,9 +6099,19 @@ func (sc palFX) Run(c *Char, _ []int32) bool {
 type allPalFX palFX
 
 func (sc allPalFX) Run(c *Char, _ []int32) bool {
+	previous := *sys.allPalFX
 	sys.allPalFX.clear()
+	sys.allPalFX.restoreFM2KState(&previous)
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
-		palFX(sc).runSub(c, &sys.allPalFX.PalFXDef, paramID, exp)
+		if paramID == palFX_parasitismFM2KPalette {
+			values := [7]int32{}
+			for i := range values {
+				values[i] = exp[i].evalI(c)
+			}
+			sys.allPalFX.setFM2KPalette(values)
+		} else {
+			palFX(sc).runSub(c, &sys.allPalFX.PalFXDef, paramID, exp)
+		}
 		// Forcing 1.1 kind behavior
 		sys.allPalFX.invertblend = Clamp(sys.allPalFX.invertblend, 0, 1)
 		return true
@@ -6021,6 +6131,7 @@ func (sc bgPalFX) Run(c *Char, _ []int32) bool {
 	bgidx := int(-1)
 
 	pfx := *newPalFXDef()
+	var fm2kPalette *[7]int32
 	pfx.invertblend = -2 // Forcing 1.1 behavior
 
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
@@ -6029,6 +6140,12 @@ func (sc bgPalFX) Run(c *Char, _ []int32) bool {
 			bgid = exp[0].evalI(c)
 		case bgPalFX_index:
 			bgidx = int(exp[0].evalI(c))
+		case palFX_parasitismFM2KPalette:
+			values := [7]int32{}
+			for i := range values {
+				values[i] = exp[i].evalI(c)
+			}
+			fm2kPalette = &values
 		default:
 			// Parse PalFX parameters
 			if isPalFXParam(paramID) {
@@ -6041,9 +6158,17 @@ func (sc bgPalFX) Run(c *Char, _ []int32) bool {
 	// Apply BGPalFX
 	if bgid < 0 && bgidx < 0 {
 		// Apply to stage itself
+		previous := *sys.bgPalFX
 		sys.bgPalFX.clear()
+		sys.bgPalFX.restoreFM2KState(&previous)
 		sys.bgPalFX.PalFXDef = pfx
 		sys.bgPalFX.invertblend = -3
+		if fm2kPalette != nil {
+			// Keep the generated standard add for stock engines, but do not layer
+			// it under the bundled runtime's typed RGB565 palette operation.
+			sys.bgPalFX.add = [3]int32{}
+			sys.bgPalFX.setFM2KPalette(*fm2kPalette)
+		}
 	} else {
 		// Apply to specific elements
 		backgrounds := c.getMultipleStageBg(bgid, bgidx, true)
@@ -7125,6 +7250,7 @@ const (
 	afterImage_paladd
 	afterImage_palmul
 	afterImage_ignorehitpause
+	afterImage_parasitismFM2K
 	afterImage_last = iota + palFX_last + 1 - 1
 	afterImage_redirectid
 )
@@ -7212,6 +7338,23 @@ func (sc afterImage) runSub(c, crun *Char, ai *AfterImage, paramID byte, exp []B
 		}
 	case afterImage_ignorehitpause:
 		ai.ignorehitpause = exp[0].evalB(c)
+	case afterImage_parasitismFM2K:
+		ai.fm2k = true
+		ai.fm2kCount = Max(1, exp[0].evalI(c))
+		ai.fm2kInterval = Max(1, exp[1].evalI(c))
+		ai.fm2kTrans = exp[2].evalI(c)
+		ai.fm2kGradient = exp[3].evalI(c)
+		for channel := 0; channel < len(ai.fm2kColor); channel++ {
+			ai.fm2kColor[channel] = exp[channel+4].evalI(c)
+		}
+		ai.fm2kCountdown = 0
+		ai.fm2kPhase = 0
+		ai.fm2kSkipRecord = true
+		if ai.fm2kGradient == 2 {
+			// Smooth colors are evaluated from the source countdown in
+			// recAndCue. Keep paladd only as the stock-MUGEN fallback.
+			ai.add = [3]int32{}
+		}
 	}
 }
 
@@ -7262,6 +7405,11 @@ func (sc afterImageTime) Run(c *Char, _ []int32) bool {
 		return false
 	}
 
+	ownerStateNo := c.ss.no
+	if sys.workingState != nil {
+		ownerStateNo = sys.workingState.stateNo
+	}
+	targetStateNo := crun.ss.no
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
 		case afterImageTime_time:
@@ -7269,8 +7417,17 @@ func (sc afterImageTime) Run(c *Char, _ []int32) bool {
 			if time == 1 {
 				time = 0
 			}
+			beforeTime := crun.aimg.time
 			crun.aimg.time = time
 			crun.aimg.timecount = 0
+			parasitismRecordAfterImageTimeController(
+				c,
+				crun,
+				ownerStateNo,
+				targetStateNo,
+				beforeTime,
+				time,
+			)
 		}
 		return true
 	})
@@ -9320,6 +9477,7 @@ const (
 	varSet_value
 	varSet_varType
 	varSet_redirectid
+	varSet_parasitismFM2KAI
 )
 
 func (sc varSet) Run(c *Char, _ []int32) bool {
@@ -9332,6 +9490,8 @@ func (sc varSet) Run(c *Char, _ []int32) bool {
 	var value BytecodeValue
 	var scType int32
 	var varType int32
+	var fm2kAiMode, fm2kAiDetail, fm2kAiSourceIndex int32
+	var fm2kAiEligibility BytecodeExp
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
 		case varSet_index:
@@ -9347,9 +9507,78 @@ func (sc varSet) Run(c *Char, _ []int32) bool {
 			scType = exp[0].evalI(c)
 		case varSet_varType:
 			varType = exp[0].evalI(c)
+		case varSet_parasitismFM2KAI:
+			fm2kAiMode = exp[0].evalI(c)
+			fm2kAiDetail = exp[1].evalI(c)
+			fm2kAiEligibility = exp[2]
+			fm2kAiSourceIndex = exp[3].evalI(c)
 		}
 		return true
 	})
+	if fm2kAiMode != 0 {
+		crun.fm2kAI = true
+		// 19666.exe stores AI strength as 1..100. IKEMEN exposes 1..8,
+		// so this bundled-runtime bridge maps level 8 to the source maximum.
+		strength := crun.fm2kAIStrength()
+		switch fm2kAiMode {
+		case 1:
+			// 0x00411339..0x00411370 decrements only while no rule is active.
+			// A positive result returns without consuming the LCG; otherwise the
+			// cooldown is resampled and the fixed 100-row scan begins immediately.
+			const cooldownMask int32 = 0x1fe000
+			const cooldownShift uint = 13
+			const cooldownBias int32 = 50
+			cooldown := ((crun.varGet(index).ToI() & cooldownMask) >> cooldownShift) - cooldownBias - 1
+			if cooldown > 0 {
+				value = BytecodeInt((cooldown + cooldownBias) << cooldownShift)
+				break
+			}
+
+			callsBefore := sys.fm2kRandomCalls
+			randomValue := sys.fm2kRandom()
+			sourceCooldown := randomValue%(101-strength) - strength + 50
+			targetCooldown := int32(0)
+			if sourceCooldown > 0 {
+				// Project the source 100 Hz duration onto IKEMEN's 60 Hz ticks.
+				targetCooldown = (sourceCooldown*3 + 2) / 5
+			}
+			value = BytecodeInt(((targetCooldown + cooldownBias) << cooldownShift) | (1 << 11))
+			parasitismRecordFM2KAIRandom(c, fm2kAiMode, fm2kAiSourceIndex,
+				callsBefore, sys.fm2kRandomCalls, randomValue, strength,
+				fm2kAiDetail, sourceCooldown, targetCooldown, true)
+
+		case 2:
+			// 0x0041139B consumes once for every one of the 100 fixed rows,
+			// before probability, distance, and airborne eligibility are tested.
+			callsBefore := sys.fm2kRandomCalls
+			randomValue := sys.fm2kRandom()
+			probability := Clamp(fm2kAiDetail, 0, 100)
+			remainder := randomValue % 100
+			accepted := remainder < probability
+			if accepted && fm2kAiEligibility != nil {
+				accepted = fm2kAiEligibility.evalB(c)
+			}
+			parasitismRecordFM2KAIRandom(c, fm2kAiMode, fm2kAiSourceIndex,
+				callsBefore, sys.fm2kRandomCalls, randomValue, strength,
+				probability, remainder, remainder, accepted)
+			if !accepted {
+				return false
+			}
+
+		case 3:
+			// 0x00411475..0x004114CD consumes even for an inactive/end slot,
+			// then adds the raw UInt16 duration to rand % (101-strength).
+			callsBefore := sys.fm2kRandomCalls
+			randomValue := sys.fm2kRandom()
+			sourceBase := Max(0, value.ToI())
+			sourceDuration := sourceBase + randomValue%(101-strength)
+			targetDuration := Max(1, (sourceDuration*3+2)/5)
+			value = BytecodeFloat(float32(targetDuration - 1))
+			parasitismRecordFM2KAIRandom(c, fm2kAiMode, fm2kAiSourceIndex,
+				callsBefore, sys.fm2kRandomCalls, randomValue, strength,
+				sourceBase, sourceDuration, targetDuration, true)
+		}
+	}
 	crun.cnsVarSet(index, value, scType, varType)
 	return false
 }
@@ -9994,30 +10223,61 @@ const (
 	envShake_mul
 	envShake_phase
 	envShake_dir
+	envShake_parasitismFM2K
 )
 
 func (sc envShake) Run(c *Char, _ []int32) bool {
-	sys.envShake.clear()
+	next := EnvShake{}
+	next.clear()
+	fm2k := [6]int32{}
+	hasFM2K := false
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
 		case envShake_time:
-			sys.envShake.time = exp[0].evalI(c)
+			next.time = exp[0].evalI(c)
 		case envShake_ampl:
-			sys.envShake.ampl = float32(int32(float32(exp[0].evalI(c)) * c.localscl))
+			next.ampl = float32(int32(float32(exp[0].evalI(c)) * c.localscl))
 			// Because of how localscl works, the amplitude will be slightly smaller during widescreen
 			// This also happens in Mugen however
 		case envShake_freq:
-			sys.envShake.freq = Max(0, exp[0].evalF(c)*float32(math.Pi)/180)
+			next.freq = Max(0, exp[0].evalF(c)*float32(math.Pi)/180)
 		case envShake_phase:
-			sys.envShake.phase = Max(-180*float32(math.Pi)/180, exp[0].evalF(c)*float32(math.Pi)/180)
+			next.phase = Max(-180*float32(math.Pi)/180, exp[0].evalF(c)*float32(math.Pi)/180)
 		case envShake_mul:
-			sys.envShake.mul = exp[0].evalF(c)
+			next.mul = exp[0].evalF(c)
 		case envShake_dir:
-			sys.envShake.dir = Max(0, exp[0].evalF(c)*float32(math.Pi)/180)
+			next.dir = Max(0, exp[0].evalF(c)*float32(math.Pi)/180)
+		case envShake_parasitismFM2K:
+			hasFM2K = true
+			for i := range fm2k {
+				fm2k[i] = exp[i].evalI(c)
+			}
 		}
 		return true
 	})
-	sys.envShake.setDefaultPhase()
+	if hasFM2K {
+		if !sys.envShake.fm2k {
+			sys.envShake.clear()
+			sys.envShake.fm2k = true
+		}
+		for axis := 0; axis < 2; axis++ {
+			mode := fm2k[axis*3]
+			if mode == 0 {
+				continue
+			}
+			sys.envShake.fm2kMode[axis] = mode
+			sys.envShake.fm2kAmpl[axis] = float32(fm2k[axis*3+1]) * c.localscl
+			sys.envShake.fm2kRandomRange[axis] = fm2k[axis*3+1]
+			sys.envShake.fm2kScale[axis] = c.localscl
+			sys.envShake.fm2kDuration[axis] = Max(0, fm2k[axis*3+2])
+			sys.envShake.fm2kRemaining[axis] = sys.envShake.fm2kDuration[axis]
+			sys.envShake.fm2kOffset[axis] = 0
+		}
+		sys.envShake.fm2kLastSourceTick = sys.gameTime() * 5 / 3
+	} else {
+		sys.envShake = next
+		sys.envShake.setDefaultPhase()
+	}
 	return false
 }
 
@@ -14123,6 +14383,8 @@ const (
 	modifyPlayer_movecountered
 	modifyPlayer_hitpausetime
 	modifyPlayer_pausemovetime
+	modifyPlayer_playerno_self_hitpausetimeadd
+	modifyPlayer_playerno_other_hitpausetimeadd
 	modifyPlayer_supermovetime
 	modifyPlayer_unhittabletime
 	modifyPlayer_attack
@@ -14138,6 +14400,8 @@ func (sc modifyPlayer) Run(c *Char, _ []int32) bool {
 	if crun == nil {
 		return false
 	}
+	var selfPlayerNoHitPauseTimeAdd int32
+	var otherPlayerNoHitPauseTimeAdd int32
 
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
@@ -14212,9 +14476,13 @@ func (sc modifyPlayer) Run(c *Char, _ []int32) bool {
 		case modifyPlayer_movecountered:
 			crun.counterHit = exp[0].evalB(c)
 		case modifyPlayer_hitpausetime:
-			crun.hitPauseTime = Max(0, exp[0].evalI(c))
+			crun.hitPauseTimeSet(Max(0, exp[0].evalI(c)))
 		case modifyPlayer_pausemovetime:
 			crun.pauseMovetime = Max(0, exp[0].evalI(c))
+		case modifyPlayer_playerno_self_hitpausetimeadd:
+			selfPlayerNoHitPauseTimeAdd = Max(0, exp[0].evalI(c))
+		case modifyPlayer_playerno_other_hitpausetimeadd:
+			otherPlayerNoHitPauseTimeAdd = Max(0, exp[0].evalI(c))
 		case modifyPlayer_supermovetime:
 			crun.superMovetime = Max(0, exp[0].evalI(c))
 		case modifyPlayer_unhittabletime:
@@ -14237,6 +14505,27 @@ func (sc modifyPlayer) Run(c *Char, _ []int32) bool {
 		}
 		return true
 	})
+	if selfPlayerNoHitPauseTimeAdd > 0 || otherPlayerNoHitPauseTimeAdd > 0 {
+		for playerNo, playerEntities := range sys.chars {
+			addTime := otherPlayerNoHitPauseTimeAdd
+			if playerNo == c.playerNo {
+				if c.helperIndex != 0 {
+					continue
+				}
+				addTime = selfPlayerNoHitPauseTimeAdd
+			}
+			if addTime <= 0 {
+				continue
+			}
+			for _, entity := range playerEntities {
+				if entity == nil || entity.csf(CSF_destroy) ||
+					entity.scf(SCF_disabled|SCF_standby) {
+					continue
+				}
+				entity.fm2kPauseTimeAdd(addTime, entity == c)
+			}
+		}
+	}
 	return false
 }
 
@@ -15008,6 +15297,7 @@ func (sc mapReset) Run(c *Char, _ []int32) bool {
 
 // StateDef data struct
 type StateBytecode struct {
+	stateNo   int32
 	stateType StateType
 	moveType  MoveType
 	physics   StateType

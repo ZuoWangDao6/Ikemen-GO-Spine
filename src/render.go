@@ -607,8 +607,21 @@ func RenderSprite(rp RenderParams) {
 
 	// PalFX and color setup
 	neg, grayscale, padd, pmul, invblend, hue := false, float32(0), [3]float32{0, 0, 0}, [3]float32{1, 1, 1}, int32(0), float32(0)
+	fm2kMode, fm2kAlpha, fm2kAdd := int32(0), int32(0), [3]float32{}
 	if rp.pfx != nil {
-		neg, grayscale, padd, pmul, invblend, hue = rp.pfx.getFinalPalFx(rp.blendMode, rp.blendAlpha)
+		fm2kMode = rp.pfx.fm2kMode
+		fm2kAlpha = rp.pfx.fm2kAlpha
+		palFXBlendMode := rp.blendMode
+		if (fm2kMode>>1)&7 != 0 {
+			// The FM2K shader performs transparency after palette processing.
+			// Do not let IKEMEN's native TT_sub path rewrite Dark source colors
+			// into its cross-channel negative-blend representation first.
+			palFXBlendMode = TT_none
+		}
+		neg, grayscale, padd, pmul, invblend, hue = rp.pfx.getFinalPalFx(palFXBlendMode, rp.blendAlpha)
+		for i := range fm2kAdd {
+			fm2kAdd[i] = float32(rp.pfx.fm2kAdd[i])
+		}
 	}
 
 	tint := [4]float32{
@@ -623,7 +636,13 @@ func RenderSprite(rp RenderParams) {
 
 	// Heavy state change
 	// Because renderWithBlending() sometimes needs 2 passes, we'll do most of the setup outside of render()
-	gfx.SetSpritePipeline(rp.shader)
+	shader := rp.shader
+	if fm2kMode != 0 {
+		// FM2K palette/RGB565 operations extend the built-in sprite shader.
+		// Converted characters do not declare a competing custom shader.
+		shader = ""
+	}
+	gfx.SetSpritePipeline(shader)
 
 	gfx.EnableScissor(rp.window[0], rp.window[1], rp.window[2], rp.window[3])
 
@@ -636,6 +655,9 @@ func RenderSprite(rp RenderParams) {
 	gfx.SetUniformF("gray", grayscale)
 	gfx.SetUniformF("hue", hue)
 	gfx.SetUniformFv("tint", tint[:])
+	gfx.SetUniformI("fm2kMode", int(fm2kMode))
+	gfx.SetUniformI("fm2kAlpha", int(fm2kAlpha))
+	gfx.SetUniformFv("fm2kAdd", fm2kAdd[:])
 
 	if rp.paltex == nil {
 		gfx.SetUniformI("isRgba", 1)
@@ -643,7 +665,7 @@ func RenderSprite(rp RenderParams) {
 		gfx.SetUniformI("isRgba", 0)
 	}
 
-	if rp.shader != "" {
+	if shader != "" {
 		var timeSec float32
 		if sys.middleOfMatch() {
 			timeSec = float32(sys.gameTime())
@@ -662,6 +684,14 @@ func RenderSprite(rp RenderParams) {
 			}
 		}
 		gfx.SetCustomUniforms(rp.shaderParams)
+	}
+	fm2kTransMode := (fm2kMode >> 1) & 7
+	if fm2kTransMode != 0 {
+		gfx.SetUniformF("iResolution", float32(sys.scrrect[2]), float32(sys.scrrect[3]))
+		grabTex := gfx.ResolveBackBuffer()
+		if grabTex != nil {
+			gfx.SetTexture("bgl_RenderedTexture", grabTex)
+		}
 	}
 	// Texture binding
 	gfx.SetTexture("tex", rp.tex)
@@ -684,7 +714,13 @@ func RenderSprite(rp RenderParams) {
 		renderSpriteQuad(modelview, rp)
 	}
 
-	renderWithBlending(renderPass, rp.blendMode, rp.blendAlpha, rp.paltex != nil, invblend, &neg, &padd, &pmul, rp.paltex == nil)
+	if fm2kTransMode != 0 {
+		// The fragment shader already combines source and destination using
+		// 2DFM's RGB565 transparency operation.
+		renderPass(BlendAdd, BlendOne, BlendZero, 1)
+	} else {
+		renderWithBlending(renderPass, rp.blendMode, rp.blendAlpha, rp.paltex != nil, invblend, &neg, &padd, &pmul, rp.paltex == nil)
+	}
 	gfx.DisableScissor()
 }
 

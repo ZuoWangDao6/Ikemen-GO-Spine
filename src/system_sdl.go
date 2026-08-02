@@ -41,7 +41,13 @@ func (s *System) newWindow(w, h int) (*Window, error) {
 		fullscreen = true
 	} else {
 
-		var windowFlags sdl.WindowFlags = sdl.WINDOW_INPUT_FOCUS
+		_, parasitismHidden := sys.cmdFlags["-parasitism.hidden"]
+		var windowFlags sdl.WindowFlags
+		if parasitismHidden {
+			windowFlags = sdl.WINDOW_HIDDEN
+		} else {
+			windowFlags = sdl.WINDOW_INPUT_FOCUS
+		}
 
 		// 1. INITIALIZATION & HINTS
 		if runtime.GOOS == "android" {
@@ -106,7 +112,11 @@ func (s *System) newWindow(w, h int) (*Window, error) {
 			if fullscreen {
 				windowFlags |= sdl.WINDOW_FULLSCREEN_DESKTOP
 			}
-			windowFlags |= sdl.WINDOW_SHOWN
+			if parasitismHidden {
+				windowFlags |= sdl.WINDOW_HIDDEN
+			} else {
+				windowFlags |= sdl.WINDOW_SHOWN
+			}
 			if !s.cfg.Video.Borderless {
 				windowFlags |= sdl.WINDOW_RESIZABLE
 			} else {

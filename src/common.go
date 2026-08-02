@@ -37,6 +37,22 @@ func Srand(s int32) {
 	sys.randseed = s
 }
 
+// fm2kRandom advances the process-global MSVC LCG used by 19666.exe. Keep
+// this stream separate from IKEMEN's native Park-Miller Random: all FM2K
+// consumers must eventually share this one owner and call order.
+func (s *System) fm2kRandom() int32 {
+	s.fm2kRandomState = s.fm2kRandomState*0x343fd + 0x269ec3
+	s.fm2kRandomCalls++
+	return int32((s.fm2kRandomState >> 16) & 0x7fff)
+}
+
+// fm2kAdvanceSourceLoops advances the no-reset 100 Hz process phase only by
+// an explicitly established number of source main-loop iterations. Target
+// ticks, draws, pauses, and effects must not advance it independently.
+func (s *System) fm2kAdvanceSourceLoops(count uint32) {
+	s.fm2kSourcePhase += count
+}
+
 func Rand(min, max int32) int32 {
 	return min + Random()/(IMax/(max-min+1)+1)
 }

@@ -831,6 +831,9 @@ func (a *Animation) Draw(window *[4]int32, x, y, xcs, ycs, xs, xbs, ys,
 	if a == nil || a.isBlank() {
 		return
 	}
+	if !isReflection {
+		pfx = pfx.drawFM2KPalette()
+	}
 
 	// Determine animation angle. Invert for reflection
 	h, v, angle := a.drawSub1(rot.angle, facing)

@@ -35,6 +35,9 @@ const (
 // TODO: Testing the changes and cleaning up
 type SystemStateVars struct {
 	randseed          int32
+	fm2kRandomState   uint32
+	fm2kRandomCalls   uint32
+	fm2kSourcePhase   uint32
 	matchTime         int32
 	curRoundTime      int32
 	persistRoundCount int32
@@ -179,6 +182,7 @@ var sys = System{
 	charVarsBackup:   make(map[int]CharVarBackup),
 	SystemStateVars: SystemStateVars{
 		randseed:            int32(time.Now().UnixNano()),
+		fm2kRandomState:     1,
 		scrrect:             [...]int32{0, 0, 320, 240},
 		gameWidth:           320,
 		gameHeight:          240,
@@ -1882,10 +1886,18 @@ func (s *System) zAxisOverlap(posz1, top1, bot1, localscl1, posz2, top2, bot2, l
 
 func (s *System) clsnOverlap(clsn1 [][4]float32, scl1, pos1 [2]float32, facing1 float32, angle1 float32,
 	clsn2 [][4]float32, scl2, pos2 [2]float32, facing2 float32, angle2 float32) bool {
+	overlap, _, _, _ := s.clsnOverlapResult(
+		clsn1, scl1, pos1, facing1, angle1,
+		clsn2, scl2, pos2, facing2, angle2, -1, -1, false)
+	return overlap
+}
 
+func (s *System) clsnOverlapResult(clsn1 [][4]float32, scl1, pos1 [2]float32, facing1 float32, angle1 float32,
+	clsn2 [][4]float32, scl2, pos2 [2]float32, facing2 float32, angle2 float32,
+	mask1, mask2 int32, strict bool) (bool, int, int, [2]float32) {
 	// Skip function if any boxes are missing
 	if clsn1 == nil || clsn2 == nil {
-		return false
+		return false, -1, -1, [2]float32{}
 	}
 	anface1 := facing1
 	anface2 := facing2
@@ -1915,6 +1927,13 @@ func (s *System) clsnOverlap(clsn1 [][4]float32, scl1, pos1 [2]float32, facing1 
 
 		// Loop through second set of boxes
 		for j := 0; j < len(clsn2); j++ {
+			if mask1 >= 0 || mask2 >= 0 {
+				enabled1 := mask1 < 0 || i < 32 && mask1&(int32(1)<<uint(i)) != 0
+				enabled2 := mask2 < 0 || j < 32 && mask2&(int32(1)<<uint(j)) != 0
+				if !enabled1 || !enabled2 {
+					continue
+				}
+			}
 			// Calculate positions
 			l2 := clsn2[j][0]
 			r2 := clsn2[j][2]
@@ -1931,20 +1950,57 @@ func (s *System) clsnOverlap(clsn1 [][4]float32, scl1, pos1 [2]float32, facing1 
 				if RectIntersect(left1+pos1[0], top1+pos1[1], right1-left1, bottom1-top1,
 					left2+pos2[0], top2+pos2[1], right2-left2, bottom2-top2, pos1[0], pos1[1], pos2[0], pos2[1],
 					-Rad(angle1*anface1), -Rad(angle2*anface2)) {
-					return true
+					return true, i, j, [2]float32{
+						(pos1[0] + pos2[0]) / 2,
+						(pos1[1] + pos2[1]) / 2,
+					}
 				}
 			} else {
-				if left1+pos1[0] <= right2+pos2[0] &&
-					left2+pos2[0] <= right1+pos1[0] &&
-					top1+pos1[1] <= bottom2+pos2[1] &&
-					top2+pos2[1] <= bottom1+pos1[1] {
-					return true
+				worldLeft1 := left1 + pos1[0]
+				worldRight1 := right1 + pos1[0]
+				worldTop1 := top1 + pos1[1]
+				worldBottom1 := bottom1 + pos1[1]
+				worldLeft2 := left2 + pos2[0]
+				worldRight2 := right2 + pos2[0]
+				worldTop2 := top2 + pos2[1]
+				worldBottom2 := bottom2 + pos2[1]
+				intersects := worldLeft1 <= worldRight2 &&
+					worldLeft2 <= worldRight1 &&
+					worldTop1 <= worldBottom2 &&
+					worldTop2 <= worldBottom1
+				if strict {
+					intersects = worldLeft1 < worldRight2 &&
+						worldLeft2 < worldRight1 &&
+						worldTop1 < worldBottom2 &&
+						worldTop2 < worldBottom1
+				}
+				if intersects {
+					overlapLeft := worldLeft1
+					if worldLeft2 > overlapLeft {
+						overlapLeft = worldLeft2
+					}
+					overlapRight := worldRight1
+					if worldRight2 < overlapRight {
+						overlapRight = worldRight2
+					}
+					overlapTop := worldTop1
+					if worldTop2 > overlapTop {
+						overlapTop = worldTop2
+					}
+					overlapBottom := worldBottom1
+					if worldBottom2 < overlapBottom {
+						overlapBottom = worldBottom2
+					}
+					return true, i, j, [2]float32{
+						(overlapLeft + overlapRight) / 2,
+						(overlapTop + overlapBottom) / 2,
+					}
 				}
 			}
 		}
 	}
 
-	return false
+	return false, -1, -1, [2]float32{}
 }
 
 // Assign starting player ID's in a way similar to Mugen
@@ -5481,12 +5537,21 @@ func (l *Loader) runTread() bool {
 }
 
 type EnvShake struct {
-	time  int32
-	freq  float32
-	ampl  float32
-	phase float32
-	mul   float32
-	dir   float32 // rad, for ampl=-4:  0: down first, 90: left first, 180: up first, 270: right first
+	time               int32
+	freq               float32
+	ampl               float32
+	phase              float32
+	mul                float32
+	dir                float32 // rad, for ampl=-4:  0: down first, 90: left first, 180: up first, 270: right first
+	fm2k               bool
+	fm2kMode           [2]int32
+	fm2kAmpl           [2]float32
+	fm2kDuration       [2]int32
+	fm2kRemaining      [2]int32
+	fm2kOffset         [2]float32
+	fm2kRandomRange    [2]int32
+	fm2kScale          [2]float32
+	fm2kLastSourceTick int32
 }
 
 func (es *EnvShake) clear() {
@@ -5509,6 +5574,52 @@ func (es *EnvShake) setDefaultPhase() {
 }
 
 func (es *EnvShake) next() {
+	if es.fm2k {
+		currentSourceTick := sys.gameTime() * 5 / 3
+		steps := Max(0, currentSourceTick-es.fm2kLastSourceTick)
+		es.fm2kLastSourceTick = currentSourceTick
+		for ; steps > 0; steps-- {
+			sourceTick := currentSourceTick - steps + 1
+			for axis := 0; axis < 2; axis++ {
+				if es.fm2kMode[axis] == 0 || es.fm2kRemaining[axis] == 0 {
+					continue
+				}
+				es.fm2kRemaining[axis]--
+				if es.fm2kRemaining[axis] == 0 {
+					es.fm2kOffset[axis] = 0
+					continue
+				}
+				percent := es.fm2kRemaining[axis] * 100 / Max(1, es.fm2kDuration[axis])
+				switch es.fm2kMode[axis] {
+				case 1:
+					es.fm2kOffset[axis] = es.fm2kAmpl[axis] * float32(percent) / 100
+				case 2:
+					es.fm2kOffset[axis] = es.fm2kAmpl[axis] * float32(100-percent) / 100
+				case 3:
+					es.fm2kOffset[axis] = es.fm2kAmpl[axis]
+				case 4:
+					randomRange := es.fm2kRandomRange[axis]
+					if randomRange != 0 {
+						callsBefore := sys.fm2kRandomCalls
+						randomValue := sys.fm2kRandom()
+						rawOffset := randomValue % randomRange
+						es.fm2kOffset[axis] = float32(rawOffset) * es.fm2kScale[axis]
+						displayOffset := es.fm2kOffset[axis]
+						if sourceTick&1 != 0 {
+							displayOffset = -displayOffset
+						}
+						parasitismRecordFM2KShakeRandom(
+							sourceTick, int32(axis), callsBefore,
+							sys.fm2kRandomCalls, randomValue, randomRange,
+							rawOffset, es.fm2kScale[axis], es.fm2kOffset[axis],
+							displayOffset, es.fm2kDuration[axis],
+							es.fm2kRemaining[axis])
+					}
+				}
+			}
+		}
+		return
+	}
 	if es.time > 0 {
 		es.time--
 		es.phase += es.freq
@@ -5522,6 +5633,17 @@ func (es *EnvShake) next() {
 }
 
 func (es *EnvShake) getOffset() [2]float32 {
+	if es.fm2k {
+		offset := es.fm2kOffset
+		// 19666.exe flips both axes with the process-global 100 Hz main-loop
+		// phase. The bundled runtime preserves that cadence on its match clock;
+		// the process-start parity anchor remains intentionally unclaimed.
+		if (sys.gameTime()*5/3)&1 != 0 {
+			offset[0] = -offset[0]
+			offset[1] = -offset[1]
+		}
+		return offset
+	}
 	if es.time > 0 {
 		offset := (es.ampl * float32(math.Sin(float64(es.phase))))
 		return [2]float32{offset * float32(math.Sin(float64(-es.dir))),

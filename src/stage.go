@@ -1853,6 +1853,15 @@ func (s *Stage) tick() {
 			b.palfx.eInvertall = sys.bgPalFX.eInvertall
 			b.palfx.eInvertblend = sys.bgPalFX.eInvertblend
 			b.palfx.eAllowNeg = sys.bgPalFX.eAllowNeg
+			b.palfx.fm2kMode = (b.palfx.fm2kMode &^ 1) | (sys.bgPalFX.fm2kMode & 1)
+			b.palfx.fm2kAdd = sys.bgPalFX.fm2kAdd
+			b.palfx.fm2kAlpha = sys.bgPalFX.fm2kAlpha
+			b.palfx.fm2kPaletteActive = sys.bgPalFX.fm2kPaletteActive
+			b.palfx.fm2kPaletteMode = sys.bgPalFX.fm2kPaletteMode
+			b.palfx.fm2kPaletteFrom = sys.bgPalFX.fm2kPaletteFrom
+			b.palfx.fm2kPaletteTo = sys.bgPalFX.fm2kPaletteTo
+			b.palfx.fm2kPaletteDuration = sys.bgPalFX.fm2kPaletteDuration
+			b.palfx.fm2kPaletteRemaining = sys.bgPalFX.fm2kPaletteRemaining
 		}
 	}
 
@@ -1867,6 +1876,15 @@ func (s *Stage) tick() {
 			s.model.pfx.eInvertall = sys.bgPalFX.eInvertall
 			s.model.pfx.eInvertblend = sys.bgPalFX.eInvertblend
 			s.model.pfx.eAllowNeg = sys.bgPalFX.eAllowNeg
+			s.model.pfx.fm2kMode = (s.model.pfx.fm2kMode &^ 1) | (sys.bgPalFX.fm2kMode & 1)
+			s.model.pfx.fm2kAdd = sys.bgPalFX.fm2kAdd
+			s.model.pfx.fm2kAlpha = sys.bgPalFX.fm2kAlpha
+			s.model.pfx.fm2kPaletteActive = sys.bgPalFX.fm2kPaletteActive
+			s.model.pfx.fm2kPaletteMode = sys.bgPalFX.fm2kPaletteMode
+			s.model.pfx.fm2kPaletteFrom = sys.bgPalFX.fm2kPaletteFrom
+			s.model.pfx.fm2kPaletteTo = sys.bgPalFX.fm2kPaletteTo
+			s.model.pfx.fm2kPaletteDuration = sys.bgPalFX.fm2kPaletteDuration
+			s.model.pfx.fm2kPaletteRemaining = sys.bgPalFX.fm2kPaletteRemaining
 		}
 	}
 
