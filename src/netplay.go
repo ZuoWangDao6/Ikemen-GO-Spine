@@ -25,7 +25,7 @@ const (
 	REPLAY_NUM_INPUTS  = MaxSimul * 2
 	REPLAY_INPUT_BYTES = 2 + 6
 
-	syncConfigVersion   uint16 = 1
+	syncConfigVersion   uint16 = 4
 	replayFormatVersion uint16 = 1
 	replayMagic                = "IKRPLCFG"
 )
@@ -52,19 +52,28 @@ type SyncSetting struct {
 	Value string `json:"value"`
 }
 
+type FM2KSyncState struct {
+	RandomState uint32    `json:"random_state"`
+	RandomCalls uint32    `json:"random_calls"`
+	SourcePhase uint32    `json:"source_phase"`
+	SystemVars  [16]int16 `json:"system_vars"`
+}
+
 type SyncHandshake struct {
-	SyncVersion        uint16        `json:"sync_version"`
-	Strict             []SyncSetting `json:"strict,omitempty"`
-	Host               []SyncSetting `json:"host,omitempty"`
-	ContentFingerprint string        `json:"content_fingerprint,omitempty"`
+	SyncVersion        uint16         `json:"sync_version"`
+	Strict             []SyncSetting  `json:"strict,omitempty"`
+	Host               []SyncSetting  `json:"host,omitempty"`
+	ContentFingerprint string         `json:"content_fingerprint,omitempty"`
+	FM2KState          *FM2KSyncState `json:"fm2k_state,omitempty"`
 }
 
 type ReplayHeader struct {
-	FormatVersion      uint16        `json:"format_version"`
-	SyncVersion        uint16        `json:"sync_version"`
-	Strict             []SyncSetting `json:"strict,omitempty"`
-	Host               []SyncSetting `json:"host,omitempty"`
-	ContentFingerprint string        `json:"content_fingerprint,omitempty"`
+	FormatVersion      uint16         `json:"format_version"`
+	SyncVersion        uint16         `json:"sync_version"`
+	Strict             []SyncSetting  `json:"strict,omitempty"`
+	Host               []SyncSetting  `json:"host,omitempty"`
+	ContentFingerprint string         `json:"content_fingerprint,omitempty"`
+	FM2KState          *FM2KSyncState `json:"fm2k_state,omitempty"`
 }
 
 type SessionConfigOverride struct {
@@ -842,6 +851,7 @@ type ReplayFile struct {
 	strictSettings     []SyncSetting
 	hostSettings       []SyncSetting
 	contentFingerprint string
+	fm2kState          *FM2KSyncState
 	warning            string
 }
 
@@ -863,14 +873,21 @@ func OpenReplayFile(filename string) *ReplayFile {
 		out.strictSettings = cloneSyncSettings(header.Strict)
 		out.hostSettings = cloneSyncSettings(header.Host)
 		out.contentFingerprint = header.ContentFingerprint
+		out.fm2kState = header.FM2KState
 		if header.SyncVersion != syncConfigVersion {
 			out.warning = fmt.Sprintf(
 				"replay sync config version mismatch (replay=%d engine=%d); playback is best-effort",
 				header.SyncVersion, syncConfigVersion,
 			)
 		}
+		if header.FM2KState == nil {
+			if out.warning != "" {
+				out.warning += "; "
+			}
+			out.warning += "replay has no FM2K global state; FM2K playback is best-effort"
+		}
 	} else {
-		out.warning = "legacy replay without sync config header; playback is best-effort"
+		out.warning = "legacy replay without sync config or FM2K global state; playback is best-effort"
 	}
 
 	log.Printf("Replay file opened: %s", filename)
@@ -921,6 +938,11 @@ func (rf *ReplayFile) Synchronize() {
 		if err := binary.Read(rf.file, binary.LittleEndian, &seed); err == nil {
 			Srand(seed)
 		}
+		if rf.fm2kState != nil {
+			sys.applyFM2KSyncState(rf.fm2kState)
+		} else {
+			log.Printf("Replay FM2K state unavailable; preserving current runtime state (best-effort playback)")
+		}
 
 		// Read pre-match time
 		var pmTime int32
@@ -931,7 +953,8 @@ func (rf *ReplayFile) Synchronize() {
 		}
 
 		// Log status
-		log.Printf("Replay synchronized: seed=%d pmTime=%d", seed, pmTime)
+		log.Printf("Replay synchronized: seed=%d pmTime=%d fm2kState=%08X fm2kCalls=%d fm2kPhase=%d",
+			seed, pmTime, sys.fm2kRandomState, sys.fm2kRandomCalls, sys.fm2kSourcePhase)
 	}
 }
 
@@ -1345,6 +1368,29 @@ func (s *System) endSyncSessionOverride() error {
 	return nil
 }
 
+func (s *System) currentFM2KSyncState() *FM2KSyncState {
+	return &FM2KSyncState{
+		RandomState: s.fm2kRandomState,
+		RandomCalls: s.fm2kRandomCalls,
+		SourcePhase: s.fm2kSourcePhase,
+		SystemVars:  s.fm2kSystemVars,
+	}
+}
+
+func (s *System) applyFM2KSyncState(state *FM2KSyncState) {
+	if state == nil {
+		return
+	}
+	s.fm2kRandomState = state.RandomState
+	s.fm2kRandomCalls = state.RandomCalls
+	s.fm2kSourcePhase = state.SourcePhase
+	s.fm2kSystemVars = state.SystemVars
+}
+
+func equalFM2KSyncState(a, b *FM2KSyncState) bool {
+	return a != nil && b != nil && *a == *b
+}
+
 func (s *System) currentReplayHeader() *ReplayHeader {
 	if !s.netplayOverride.Active {
 		return nil
@@ -1355,6 +1401,7 @@ func (s *System) currentReplayHeader() *ReplayHeader {
 		Strict:             cloneSyncSettings(s.netplayOverride.Strict),
 		Host:               cloneSyncSettings(s.netplayOverride.AppliedHost),
 		ContentFingerprint: s.netplayOverride.ContentFingerprint,
+		FM2KState:          s.currentFM2KSyncState(),
 	}
 }
 
@@ -1385,9 +1432,12 @@ func (s *System) synchronizeNetplayConfig(nc *NetConnection) (*ReplayHeader, err
 			Strict:             localStrict,
 			Host:               localHost,
 			ContentFingerprint: localFingerprint,
+			FM2KState:          s.currentFM2KSyncState(),
 		}
-		log.Printf("Netplay sync config host->peer: sending strict=%d host=%d fingerprint=%q",
-			len(localStrict), len(localHost), localFingerprint)
+		log.Printf("Netplay sync config host->peer: sending strict=%d host=%d fingerprint=%q fm2k=%08X/%d/%d",
+			len(localStrict), len(localHost), localFingerprint,
+			hostPayload.FM2KState.RandomState, hostPayload.FM2KState.RandomCalls,
+			hostPayload.FM2KState.SourcePhase)
 		if err := nc.writeJSON(hostPayload); err != nil {
 			return nil, err
 		}
@@ -1400,6 +1450,9 @@ func (s *System) synchronizeNetplayConfig(nc *NetConnection) (*ReplayHeader, err
 			len(guestPayload.Strict), len(guestPayload.Host), guestPayload.ContentFingerprint)
 		if guestPayload.SyncVersion != syncConfigVersion {
 			return nil, Error("Sync config version mismatch")
+		}
+		if !equalFM2KSyncState(hostPayload.FM2KState, guestPayload.FM2KState) {
+			return nil, Error("FM2K global state synchronization mismatch")
 		}
 		if err := validateHostSignature(localHost, guestPayload.Host); err != nil {
 			return nil, err
@@ -1428,6 +1481,7 @@ func (s *System) synchronizeNetplayConfig(nc *NetConnection) (*ReplayHeader, err
 		Strict:             localStrict,
 		Host:               localHost,
 		ContentFingerprint: localFingerprint,
+		FM2KState:          hostPayload.FM2KState,
 	}
 	sendGuestPayload := func() error {
 		log.Printf("Netplay sync config peer->host ack: sending strict=%d host=%d fingerprint=%q",
@@ -1440,6 +1494,12 @@ func (s *System) synchronizeNetplayConfig(nc *NetConnection) (*ReplayHeader, err
 			return nil, err
 		}
 		return nil, Error("Sync config version mismatch")
+	}
+	if hostPayload.FM2KState == nil {
+		if err := sendGuestPayload(); err != nil {
+			return nil, err
+		}
+		return nil, Error("FM2K global state missing from host handshake")
 	}
 	if err := validateHostSignature(localHost, hostPayload.Host); err != nil {
 		if werr := sendGuestPayload(); werr != nil {
@@ -1466,6 +1526,7 @@ func (s *System) synchronizeNetplayConfig(nc *NetConnection) (*ReplayHeader, err
 	if err := sendGuestPayload(); err != nil {
 		return nil, err
 	}
+	s.applyFM2KSyncState(hostPayload.FM2KState)
 
 	return s.currentReplayHeader(), nil
 }

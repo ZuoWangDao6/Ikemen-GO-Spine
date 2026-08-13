@@ -94,6 +94,7 @@ type OpCode byte
 const (
 	OC_var OpCode = iota
 	OC_sysvar
+	OC_fm2ksystemvar
 	OC_fvar
 	OC_sysfvar
 	OC_localvar
@@ -2366,6 +2367,13 @@ func (be BytecodeExp) run(c *Char) BytecodeValue {
 			*sys.bcStack.Top() = c.varGet(sys.bcStack.Top().ToI())
 		case OC_sysvar:
 			*sys.bcStack.Top() = c.sysVarGet(sys.bcStack.Top().ToI())
+		case OC_fm2ksystemvar:
+			index := sys.bcStack.Top().ToI()
+			if index < 0 || index >= int32(len(sys.fm2kSystemVars)) {
+				*sys.bcStack.Top() = BytecodeUndefined()
+			} else {
+				*sys.bcStack.Top() = BytecodeInt(int32(sys.fm2kSystemVars[index]))
+			}
 		case OC_fvar:
 			*sys.bcStack.Top() = c.fvarGet(sys.bcStack.Top().ToI())
 		case OC_sysfvar:
@@ -3274,13 +3282,16 @@ func (be BytecodeExp) run_ex(c *Char, i *int, oc *Char) {
 		c1 := sys.bcStack.Pop().ToI()
 		sys.bcStack.PushB(c.clsnOverlapTrigger(c1, id, c2))
 	case OC_ex_clsnoverlapenemy:
+		commitOnMatch := sys.bcStack.Pop().ToB()
+		targetKind := sys.bcStack.Pop().ToI()
 		cancelAttacks := sys.bcStack.Pop().ToB()
 		targetMaskVar := sys.bcStack.Pop().ToI()
 		ownMaskVar := sys.bcStack.Pop().ToI()
 		c2 := sys.bcStack.Pop().ToI()
 		c1 := sys.bcStack.Pop().ToI()
 		sys.bcStack.PushB(c.clsnOverlapEnemyTrigger(
-			c1, c2, ownMaskVar, targetMaskVar, cancelAttacks))
+			c1, c2, ownMaskVar, targetMaskVar, cancelAttacks, targetKind,
+			commitOnMatch))
 	case OC_ex_combocount:
 		sys.bcStack.PushI(c.comboCount())
 	case OC_ex_consecutivewins:
@@ -7946,6 +7957,12 @@ func (sc hitDef) Run(c *Char, _ []int32) bool {
 	if crun == nil {
 		return false
 	}
+	currentAttackKey := uint64(uint32(crun.ss.no))<<32 | uint64(uint32(crun.ss.time+1))
+	if crun.fm2kClearedAttackKey == currentAttackKey {
+		crun.hitdef.reset(crun, nil)
+		crun.atktmp = 0
+		return false
+	}
 
 	crun.hitdef.reset(crun, nil)
 
@@ -9478,7 +9495,52 @@ const (
 	varSet_varType
 	varSet_redirectid
 	varSet_parasitismFM2KAI
+	varSet_parasitismFM2KVariable
 )
+
+// fm2kVariableWrite preserves the 16-bit source slots and the saturating Add
+// semantics at 19666.exe 0x004138F0..0x0041391D. Task variables remain on the
+// current entity, Character variables use the existing RootVarSet redirect,
+// and System variables use the rollback-copied process-global owner.
+func fm2kVariableWrite(c *Char, index int32, value BytecodeValue, scope int32,
+	scType int32) (before, after int32, ok bool) {
+	delta := int32(int16(value.ToI()))
+	add := scType == 1 || scType == 3 || scType == 5
+	if scope == 2 {
+		if index < 0 || index >= int32(len(sys.fm2kSystemVars)) {
+			return 0, 0, false
+		}
+		before = int32(sys.fm2kSystemVars[index])
+		after = delta
+		if add {
+			after = Clamp(before+delta, -30000, 30000)
+		}
+		sys.fm2kSystemVars[index] = int16(after)
+		return before, after, true
+	}
+	if c == nil || (scope != 0 && scope != 1) {
+		return 0, 0, false
+	}
+	target := c
+	if scope == 1 {
+		switch scType {
+		case 2, 3:
+			target = c.parent(true)
+		case 4, 5:
+			target = c.root(true)
+		}
+	}
+	if target == nil {
+		return 0, 0, false
+	}
+	before = int32(int16(target.varGet(index).ToI()))
+	after = delta
+	if add {
+		after = Clamp(before+delta, -30000, 30000)
+	}
+	target.varSet(index, after)
+	return before, after, true
+}
 
 func (sc varSet) Run(c *Char, _ []int32) bool {
 	crun := getRedirectedChar(c, StateControllerBase(sc), varSet_redirectid, "VarSet")
@@ -9492,6 +9554,8 @@ func (sc varSet) Run(c *Char, _ []int32) bool {
 	var varType int32
 	var fm2kAiMode, fm2kAiDetail, fm2kAiSourceIndex int32
 	var fm2kAiEligibility BytecodeExp
+	var fm2kVariableScope int32 = -1
+	var fm2kVariableSourceIndex int32
 	StateControllerBase(sc).run(c, func(paramID byte, exp []BytecodeExp) bool {
 		switch paramID {
 		case varSet_index:
@@ -9512,6 +9576,9 @@ func (sc varSet) Run(c *Char, _ []int32) bool {
 			fm2kAiDetail = exp[1].evalI(c)
 			fm2kAiEligibility = exp[2]
 			fm2kAiSourceIndex = exp[3].evalI(c)
+		case varSet_parasitismFM2KVariable:
+			fm2kVariableScope = exp[0].evalI(c)
+			fm2kVariableSourceIndex = exp[1].evalI(c)
 		}
 		return true
 	})
@@ -9578,6 +9645,16 @@ func (sc varSet) Run(c *Char, _ []int32) bool {
 				callsBefore, sys.fm2kRandomCalls, randomValue, strength,
 				sourceBase, sourceDuration, targetDuration, true)
 		}
+	}
+	if fm2kVariableScope >= 0 {
+		before, after, ok := fm2kVariableWrite(
+			crun, index, value, fm2kVariableScope, scType)
+		if ok {
+			parasitismRecordFM2KVariableWrite(crun, fm2kVariableScope,
+				fm2kVariableSourceIndex, index, before, after,
+				scType == 1 || scType == 3 || scType == 5)
+		}
+		return false
 	}
 	crun.cnsVarSet(index, value, scType, varType)
 	return false

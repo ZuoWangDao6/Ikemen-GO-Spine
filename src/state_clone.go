@@ -305,6 +305,8 @@ func (c *Char) Clone(a *arena.Arena, gsp *GameStatePool) (result Char) {
 
 	result.targets = arena.MakeSlice[int32](a, len(c.targets), len(c.targets))
 	copy(result.targets, c.targets)
+	result.fm2kCommittedTargets = arena.MakeSlice[int32](a, len(c.fm2kCommittedTargets), len(c.fm2kCommittedTargets))
+	copy(result.fm2kCommittedTargets, c.fm2kCommittedTargets)
 
 	result.hitdefTargets = arena.MakeSlice[int32](a, len(c.hitdefTargets), len(c.hitdefTargets))
 	copy(result.hitdefTargets, c.hitdefTargets)

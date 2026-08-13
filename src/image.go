@@ -85,6 +85,8 @@ type PalFX struct {
 	fm2kPaletteDuration       int32
 	fm2kPaletteRemaining      int32
 	fm2kPaletteLastSourceTick int32
+	fm2kPaletteSampleValid    bool
+	fm2kPaletteSample         [4]int32
 }
 
 func newPalFX() *PalFX {
@@ -107,6 +109,8 @@ func (pf *PalFX) clearWithNeg(neg bool) {
 	pf.fm2kPaletteDuration = 0
 	pf.fm2kPaletteRemaining = 0
 	pf.fm2kPaletteLastSourceTick = 0
+	pf.fm2kPaletteSampleValid = false
+	pf.fm2kPaletteSample = [4]int32{}
 	for i := 0; i < len(pf.sintime); i++ {
 		pf.sintime[i] = 0
 	}
@@ -136,6 +140,8 @@ func (pf *PalFX) restoreFM2KState(previous *PalFX) {
 	pf.fm2kPaletteDuration = previous.fm2kPaletteDuration
 	pf.fm2kPaletteRemaining = previous.fm2kPaletteRemaining
 	pf.fm2kPaletteLastSourceTick = previous.fm2kPaletteLastSourceTick
+	pf.fm2kPaletteSampleValid = previous.fm2kPaletteSampleValid
+	pf.fm2kPaletteSample = previous.fm2kPaletteSample
 }
 
 func (pf *PalFX) setFM2KPalette(values [7]int32) {
@@ -151,6 +157,8 @@ func (pf *PalFX) setFM2KPalette(values [7]int32) {
 	pf.fm2kPaletteDuration = Max(0, values[5])
 	pf.fm2kPaletteRemaining = pf.fm2kPaletteDuration
 	pf.fm2kPaletteLastSourceTick = sys.gameTime() * 5 / 3
+	pf.fm2kPaletteSampleValid = false
+	pf.fm2kPaletteSample = [4]int32{}
 	pf.fm2kMode |= 1
 	pf.fm2kAdd = [3]int32{
 		pf.fm2kPaletteFrom[0], pf.fm2kPaletteFrom[1], pf.fm2kPaletteFrom[2]}
@@ -192,35 +200,52 @@ func (pf *PalFX) stepFM2KPalette() {
 	pf.fm2kMode |= 1
 }
 
-// drawFM2KPalette performs mode 3 at the source draw boundary. 19666.exe
-// consumes one process-global value for the complete RGBA tuple each time a
-// visible entity enters 0x0040CA90; it does not mutate the shared palette
-// profile itself, so the sampled values live only in this draw copy.
-func (pf *PalFX) drawFM2KPalette() *PalFX {
-	if pf == nil || !pf.fm2kPaletteActive || pf.fm2kPaletteMode != 3 ||
+// sampleFM2KPalette performs mode 3 at the rollback-simulated source draw
+// boundary. 19666.exe consumes one process-global value for the complete RGBA
+// tuple each time a visible entity enters 0x0040CA90. Keep the last tuple in
+// the saved PalFX state, and return a per-entity copy so a shared PalFX owner
+// cannot let a later entity overwrite an earlier entity's queued draw.
+func (pf *PalFX) sampleFM2KPalette() *PalFX {
+	if pf == nil {
+		return pf
+	}
+	pf.fm2kPaletteSampleValid = false
+	if !pf.fm2kPaletteActive || pf.fm2kPaletteMode != 3 ||
 		pf.fm2kPaletteRemaining <= 0 {
 		return pf
 	}
 
-	draw := *pf
 	callsBefore := sys.fm2kRandomCalls
 	randomValue := sys.fm2kRandom()
 	randomPercent := randomValue % 100
 	for channel := 0; channel < 4; channel++ {
-		value := (pf.fm2kPaletteTo[channel]*(100-randomPercent) +
+		pf.fm2kPaletteSample[channel] = (pf.fm2kPaletteTo[channel]*(100-randomPercent) +
 			pf.fm2kPaletteFrom[channel]*randomPercent) / 100
-		if channel < 3 {
-			draw.fm2kAdd[channel] = value
-		} else {
-			draw.fm2kAlpha = value
-		}
 	}
-	draw.fm2kMode |= 1
+	pf.fm2kPaletteSampleValid = true
 	parasitismRecordFM2KPaletteRandom(
 		callsBefore, sys.fm2kRandomCalls, randomValue, randomPercent,
 		pf.fm2kPaletteFrom, pf.fm2kPaletteTo,
-		[4]int32{draw.fm2kAdd[0], draw.fm2kAdd[1], draw.fm2kAdd[2], draw.fm2kAlpha},
+		pf.fm2kPaletteSample,
 		pf.fm2kPaletteDuration, pf.fm2kPaletteRemaining)
+	draw := *pf
+	return &draw
+}
+
+// drawFM2KPalette is deliberately pure. Rollback re-simulation samples the
+// shared LCG before rendering; this method only projects the queued tuple onto
+// the per-entity PalFX copy consumed by the renderer.
+func (pf *PalFX) drawFM2KPalette() *PalFX {
+	if pf == nil || !pf.fm2kPaletteSampleValid || !pf.fm2kPaletteActive ||
+		pf.fm2kPaletteMode != 3 || pf.fm2kPaletteRemaining <= 0 {
+		return pf
+	}
+
+	draw := *pf
+	draw.fm2kAdd = [3]int32{
+		pf.fm2kPaletteSample[0], pf.fm2kPaletteSample[1], pf.fm2kPaletteSample[2]}
+	draw.fm2kAlpha = pf.fm2kPaletteSample[3]
+	draw.fm2kMode |= 1
 	return &draw
 }
 

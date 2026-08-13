@@ -3395,7 +3395,9 @@ type Char struct {
 	hitdefContact              bool
 	atktmp                     int8 // 1 hitdef can hit, 0 cannot hit, -1 other
 	attackCanceledTick         int
-	clsnOverlapEnemyQuery      [4][5]int32
+	fm2kClearedAttackKey       uint64
+	fm2kCommittedTargets       []int32
+	clsnOverlapEnemyQuery      [4][7]int32
 	clsnOverlapEnemyQueryTick  [4]int
 	fm2kAI                     bool
 	hittmp                     int8 // 0 idle, 1 being hit, 2 falling, -1 reversaldef
@@ -3591,16 +3593,26 @@ func (c *Char) clsnOverlapTrigger(box1, pid, box2 int32) bool {
 
 func (c *Char) clsnOverlapEnemyTrigger(
 	box1, box2, ownMaskVar, targetMaskVar int32,
-	cancelAttacks bool,
+	cancelAttacks bool, targetKind int32, commitOnMatch bool,
 ) bool {
-	query := [5]int32{box1, box2, ownMaskVar, targetMaskVar, int32(Btoi(cancelAttacks))}
+	query := [7]int32{
+		box1, box2, ownMaskVar, targetMaskVar,
+		int32(Btoi(cancelAttacks)), targetKind,
+		int32(Btoi(commitOnMatch)),
+	}
 	for i := range c.clsnOverlapEnemyQuery {
 		if c.clsnOverlapEnemyQueryTick[i] == sys.tickCount &&
 			c.clsnOverlapEnemyQuery[i] == query {
 			return true
 		}
 	}
-	remember := func(ch *Char, value [5]int32) {
+	if cancelAttacks {
+		currentAttackKey := uint64(uint32(c.ss.no))<<32 | uint64(uint32(c.ss.time+1))
+		if c.fm2kClearedAttackKey == currentAttackKey {
+			return false
+		}
+	}
+	remember := func(ch *Char, value [7]int32) {
 		slot := 0
 		for i := range ch.clsnOverlapEnemyQuery {
 			if ch.clsnOverlapEnemyQueryTick[i] != sys.tickCount {
@@ -3625,6 +3637,21 @@ func (c *Char) clsnOverlapEnemyTrigger(
 		if getter == nil || getter.id == c.id || !c.isEnemyOf(getter) {
 			continue
 		}
+		// 19666.exe 0x0040F12D skips root posture/guard filtering for
+		// non-player entities. Generated contact sensors therefore query roots
+		// and Helpers separately instead of applying EnemyNear root state to an
+		// overlapping Helper. Zero preserves the original all-entity behavior.
+		if (targetKind == 1 && getter.helperIndex != 0) ||
+			(targetKind == 2 && getter.helperIndex == 0) {
+			continue
+		}
+		if cancelAttacks {
+			targetAttackKey := uint64(uint32(getter.ss.no))<<32 |
+				uint64(uint32(getter.ss.time+1))
+			if getter.fm2kClearedAttackKey == targetAttackKey {
+				continue
+			}
+		}
 		targetMask := int32(-1)
 		if targetMaskVar >= 0 {
 			targetMask = getter.cnsvar[targetMaskVar]
@@ -3635,11 +3662,70 @@ func (c *Char) clsnOverlapEnemyTrigger(
 			getter, box1, box2, false, ownMask, targetMask, true); overlap {
 			matched = true
 			if cancelAttacks {
-				remember(getter, [5]int32{
+				reverseTargetKind := targetKind
+				if targetKind != 0 {
+					reverseTargetKind = 1
+					if c.helperIndex != 0 {
+						reverseTargetKind = 2
+					}
+				}
+				remember(getter, [7]int32{
 					box2, box1, targetMaskVar, ownMaskVar, 1,
+					reverseTargetKind, int32(Btoi(commitOnMatch)),
 				})
 				c.attackCanceledTick = sys.tickCount
 				getter.attackCanceledTick = sys.tickCount
+				if commitOnMatch {
+					// 19666.exe 0x0040EDAE..0x0040EE0B commits an armed
+					// mutual-collision action and clears all 20 AttackBox
+					// slots on both entities before normal hit detection.
+					// Clearing the active HitDefs plus the current source-time
+					// key also consumes a HitDef controller that has not run yet
+					// because of IKEMEN phase order or pause. Unbranched mutual
+					// contacts keep the existing same-tick cancellation behavior.
+					c.hitdef.attr = 0
+					c.hitdef.reversal_attr = 0
+					c.atktmp = 0
+					c.fm2kClearedAttackKey = uint64(uint32(c.ss.no))<<32 |
+						uint64(uint32(c.ss.time+1))
+					getter.hitdef.attr = 0
+					getter.hitdef.reversal_attr = 0
+					getter.atktmp = 0
+					getter.fm2kClearedAttackKey = uint64(uint32(getter.ss.no))<<32 |
+						uint64(uint32(getter.ss.time+1))
+				}
+			} else if commitOnMatch {
+				// 19666.exe keeps the concrete opposing entity selected by the
+				// Clsn1-vs-throwable-Clsn2 contact for the following [控]/[改]/
+				// target-life operations. IKEMEN models that relation through its
+				// normal target list; no synthetic HitDef or character variable is
+				// needed. The EXE stores one concrete pointer at player+0xDEF9 and
+				// overwrites it on the next accepted contact, so this adapter must not
+				// let old condition-6 contacts accumulate into an all-target operation.
+				for _, previousId := range c.fm2kCommittedTargets {
+					if previousId == getter.id {
+						continue
+					}
+					for targetIndex, targetId := range c.targets {
+						if targetId == previousId {
+							c.targets = SliceDelete(c.targets, targetIndex)
+							break
+						}
+					}
+				}
+				c.fm2kCommittedTargets = c.fm2kCommittedTargets[:0]
+				c.fm2kCommittedTargets = append(c.fm2kCommittedTargets, getter.id)
+				c.targetAddSctrl(getter.id)
+				parasitismWriteInputEvent(map[string]interface{}{
+					"event":                  "fm2k_throw_target_commit",
+					"tick":                   sys.tickCount,
+					"entityId":               c.id,
+					"entityHelperIndex":      c.helperIndex,
+					"targetEntityId":         getter.id,
+					"targetHelperIndex":      getter.helperIndex,
+					"targetIds":              append([]int32(nil), c.targets...),
+					"fm2kCommittedTargetIds": append([]int32(nil), c.fm2kCommittedTargets...),
+				})
 			}
 		}
 	}
@@ -3711,6 +3797,7 @@ func (c *Char) prepareNextRound() {
 
 	c.enemyNearP2Clear()
 	c.targets = c.targets[:0]
+	c.fm2kCommittedTargets = c.fm2kCommittedTargets[:0]
 	c.cpucmd = -1
 	c.shader = ""
 	c.shaderParams = [16]float32{}
@@ -6804,7 +6891,8 @@ func (c *Char) destroy() {
 		return
 	}
 
-	c.exitTarget()
+	c.exitTarget(false)
+	c.fm2kCommittedTargets = c.fm2kCommittedTargets[:0]
 	c.receivedDmg = 0
 	c.receivedHits = 0
 
@@ -8587,6 +8675,15 @@ func (c *Char) targetVelAddZ(tar []int32, z float32) {
 }
 
 func (c *Char) targetDrop(excludeid int32, excludechar int32, keepone bool) {
+	defer func() {
+		kept := c.fm2kCommittedTargets[:0]
+		for _, id := range c.fm2kCommittedTargets {
+			if c.hasTarget(id) {
+				kept = append(kept, id)
+			}
+		}
+		c.fm2kCommittedTargets = kept
+	}()
 	var tg []int32
 	// Keep the player with this "player ID". Used with "HitOnce" attacks such as throws
 	if keepone && excludechar > 0 {
@@ -10056,7 +10153,14 @@ func (c *Char) dropTargets() {
 				break
 			}
 			if t := sys.playerID(c.targets[i]); t != nil {
-				if t.ss.moveType != MT_H && !t.stchtmp {
+				fm2kCommitted := false
+				for _, id := range c.fm2kCommittedTargets {
+					if id == t.id {
+						fm2kCommitted = true
+						break
+					}
+				}
+				if t.ss.moveType != MT_H && !t.stchtmp && !fm2kCommitted {
 					c.targets[i] = c.targets[len(c.targets)-1]
 					c.targets = c.targets[:len(c.targets)-1]
 					if t.ghv._type != 0 { // https://github.com/ikemen-engine/Ikemen-GO/issues/1268
@@ -10077,16 +10181,47 @@ func (c *Char) removeTarget(pid int32) {
 	for i, t := range c.targets {
 		if t == pid {
 			c.targets = SliceDelete(c.targets, i)
+			break
+		}
+	}
+	for i, id := range c.fm2kCommittedTargets {
+		if id == pid {
+			c.fm2kCommittedTargets = SliceDelete(c.fm2kCommittedTargets, i)
 			return
 		}
 	}
 }
 
 // Remove self from the target lists of other players
-func (c *Char) exitTarget() {
+func (c *Char) exitTarget(preserveFM2KCommitted bool) {
 	if c.hittmp >= 0 { // If not being hit by ReversalDef
+		keptFM2K := c.ghv.targetedBy[:0]
 		for _, hb := range c.ghv.targetedBy {
 			if e := sys.playerID(hb[0]); e != nil {
+				fm2kCommitted := false
+				for _, id := range e.fm2kCommittedTargets {
+					if id == c.id {
+						fm2kCommitted = true
+						break
+					}
+				}
+				if fm2kCommitted && preserveFM2KCommitted {
+					keptFM2K = append(keptFM2K, hb)
+					continue
+				}
+				if fm2kCommitted {
+					e.removeTarget(c.id)
+					parasitismWriteInputEvent(map[string]interface{}{
+						"event":                  "fm2k_throw_target_release",
+						"tick":                   sys.tickCount,
+						"entityId":               e.id,
+						"targetEntityId":         c.id,
+						"reason":                 "entity_destroyed",
+						"targetIds":              append([]int32(nil), e.targets...),
+						"fm2kCommittedTargetIds": append([]int32(nil), e.fm2kCommittedTargets...),
+					})
+					continue
+				}
 				if e.hitdef.reversal_attr == 0 || e.hitdef.reversal_attr == -1<<31 {
 					e.removeTarget(c.id)
 				} else {
@@ -10094,10 +10229,12 @@ func (c *Char) exitTarget() {
 				}
 			}
 		}
-		c.gethitBindClear()
+		if len(keptFM2K) == 0 {
+			c.gethitBindClear()
+		}
 		// This line used to be outside the "c.hittmp >= 0" condition, but this happened
 		// https://github.com/ikemen-engine/Ikemen-GO/issues/2581
-		c.ghv.targetedBy = c.ghv.targetedBy[:0]
+		c.ghv.targetedBy = keptFM2K
 	}
 }
 
@@ -11886,6 +12023,12 @@ func (c *Char) actionRun() {
 	if c.minus != 3 || c.csf(CSF_destroy) || c.scf(SCF_disabled) {
 		return
 	}
+	if c.fm2kClearedAttackKey != 0 {
+		currentAttackKey := uint64(uint32(c.ss.no))<<32 | uint64(uint32(c.ss.time+1))
+		if c.fm2kClearedAttackKey != currentAttackKey {
+			c.fm2kClearedAttackKey = 0
+		}
+	}
 	if c.fm2kPauseTime > 0 {
 		c.minus = 1
 		return
@@ -12339,7 +12482,7 @@ func (c *Char) update() {
 		// This placement makes more sense but this difference seems partially responsible for the test case in issue #1891 not working currently
 		// Also https://github.com/ikemen-engine/Ikemen-GO/issues/1592
 		if c.ss.moveType != MT_H || c.ss.no == 5150 {
-			c.exitTarget()
+			c.exitTarget(true)
 		}
 		c.platformPosY = 0
 		c.groundAngle = 0
@@ -12919,6 +13062,14 @@ func (c *Char) cueDraw() {
 		}
 
 		if !c.asf(ASF_invisible) {
+			// Source Palette Random is consumed after action/collision and once per
+			// visible entity in the logical draw batch. Sampling here keeps the
+			// shared LCG inside rollback re-simulation while Animation.Draw remains
+			// a pure read. The returned copy preserves distinct Root/Helper tuples
+			// even when native characters share a PalFX owner.
+			if sys.renderFramePending() && !charSD.isBlank() {
+				charSD.pfx = charSD.pfx.sampleFM2KPalette()
+			}
 
 			// Add sprite to the appropriate layer's drawlist
 			sys.spriteList.add(charSD)

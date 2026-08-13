@@ -335,13 +335,32 @@ func writeI32(i32 int32) []byte {
 }
 
 func (rs *RollbackSystem) getInputs(player int) []byte {
+	inputIndex := 0
+	var reader *InputReader
+	if rs.netConnection != nil {
+		reader = rs.netConnection.buf[player].InputReader
+	} else if player >= 0 && player < len(sys.chars) && len(sys.chars[player]) > 0 {
+		c := sys.chars[player][0]
+		if c != nil && len(c.cmd) > 0 && c.cmd[0].Buffer != nil {
+			reader = c.cmd[0].Buffer.InputReader
+			inputIndex = c.controller
+			if inputIndex >= 0 && inputIndex < len(sys.inputRemap) {
+				inputIndex = sys.inputRemap[inputIndex]
+			}
+		}
+	}
+	if reader == nil {
+		reader = NewInputReader()
+		inputIndex = player
+	}
+
 	// Digital inputs
 	var ib InputBits
-	ib.KeysToBits(rs.netConnection.buf[player].InputReader.LocalInput(0))
+	ib.KeysToBits(reader.LocalInput(inputIndex))
 	bytes := writeI16(int16(ib))
 
 	// Analog inputs
-	sbyteAxes := rs.netConnection.buf[player].InputReader.LocalAnalogInput(0)
+	sbyteAxes := reader.LocalAnalogInput(inputIndex)
 	for i := 0; i < len(sbyteAxes); i++ {
 		bytes = append(bytes, byte(sbyteAxes[i]))
 	}
@@ -798,6 +817,9 @@ func (rs *RollbackSession) LiveChecksum() uint32 {
 	buf = append(buf, writeI32(int32(sys.fm2kRandomState))...)
 	buf = append(buf, writeI32(int32(sys.fm2kRandomCalls))...)
 	buf = append(buf, writeI32(int32(sys.fm2kSourcePhase))...)
+	for _, value := range sys.fm2kSystemVars {
+		buf = append(buf, writeI16(value)...)
+	}
 	buf = append(buf, writeI32(sys.matchTime)...)
 	buf = append(buf, writeI32(sys.curRoundTime)...)
 

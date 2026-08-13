@@ -38,6 +38,7 @@ type SystemStateVars struct {
 	fm2kRandomState   uint32
 	fm2kRandomCalls   uint32
 	fm2kSourcePhase   uint32
+	fm2kSystemVars    [16]int16
 	matchTime         int32
 	curRoundTime      int32
 	persistRoundCount int32
@@ -2189,6 +2190,7 @@ func (s *System) clearPlayerAssets(pn int, forceDestroy bool) {
 		// These aren't "assets" but we'll do it here
 		for _, c := range s.chars[pn] {
 			c.targets = c.targets[:0]
+			c.fm2kCommittedTargets = c.fm2kCommittedTargets[:0]
 		}
 
 		// Destroy helpers
@@ -2427,6 +2429,14 @@ func (s *System) tickInterpolation() float32 {
 		return Clamp(progress, 0, 1)
 	}
 	return 1
+}
+
+// renderFramePending mirrors the branch in addFrameTime that advances from the
+// current action pass to one logical draw batch. It intentionally ignores the
+// presentation-only frameSkip flag so rollback and lagged rendering consume
+// FM2K's process-global draw stream identically.
+func (s *System) renderFramePending() bool {
+	return s.debugPaused() || int(s.tickCountF) <= s.tickCount
 }
 
 func (s *System) addFrameTime(t float32) bool {

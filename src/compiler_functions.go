@@ -2822,6 +2822,10 @@ func (c *CharCompiler) varSetSub(is IniSection, sc *StateControllerBase, scType 
 	}
 
 	if handled {
+		if err := c.paramValue(is, sc, "parasitism.fm2kvariable",
+			varSet_parasitismFM2KVariable, VT_Int, 2, false); err != nil {
+			return err
+		}
 		if err := c.paramValue(is, sc, "redirectid", varSet_redirectid, VT_Int, 1, false); err != nil {
 			return err
 		}

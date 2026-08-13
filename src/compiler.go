@@ -256,6 +256,7 @@ var triggerMap = map[string]int{
 	"frontedgebodydist": 1,
 	"frontedgedist":     1,
 	"fvar":              1,
+	"fm2ksystemvar":     1,
 	"gameheight":        1,
 	"gametime":          1,
 	"gamewidth":         1,
@@ -1675,6 +1676,11 @@ func (c *CharCompiler) expValue(out *BytecodeExp, in *string,
 		return bvNone(), _var(true, false)
 	case "sysfvar":
 		return bvNone(), _var(true, true)
+	case "fm2ksystemvar":
+		if _, err := c.oneArg(out, in, rd, true); err != nil {
+			return bvNone(), err
+		}
+		out.append(OC_fm2ksystemvar)
 	case "ifelse":
 		if err := c.checkOpeningParenthesis(in); err != nil {
 			return bvNone(), err
@@ -2012,6 +2018,22 @@ func (c *CharCompiler) expValue(out *BytecodeExp, in *string,
 		if bv5, err = c.expBoolOr(&be4, in); err != nil {
 			return bvNone(), err
 		}
+		var be5 BytecodeExp
+		bv6 := BytecodeInt(0)
+		if c.token == "," {
+			c.token = c.tokenizer(in)
+			if bv6, err = c.expBoolOr(&be5, in); err != nil {
+				return bvNone(), err
+			}
+		}
+		var be6 BytecodeExp
+		bv7 := BytecodeInt(0)
+		if c.token == "," {
+			c.token = c.tokenizer(in)
+			if bv7, err = c.expBoolOr(&be6, in); err != nil {
+				return bvNone(), err
+			}
+		}
 		if err := c.checkClosingParenthesis(); err != nil {
 			return bvNone(), err
 		}
@@ -2023,6 +2045,10 @@ func (c *CharCompiler) expValue(out *BytecodeExp, in *string,
 		out.appendValue(bv4)
 		out.append(be4...)
 		out.appendValue(bv5)
+		out.append(be5...)
+		out.appendValue(bv6)
+		out.append(be6...)
+		out.appendValue(bv7)
 		out.append(OC_ex_, OC_ex_clsnoverlapenemy)
 	case "clsnvar":
 		if err := c.checkOpeningParenthesis(in); err != nil {
